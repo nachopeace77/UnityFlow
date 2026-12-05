@@ -1,0 +1,97 @@
+name: Build UnityFlow
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  build:
+    name: Build (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            cmake_args: -A x64
+            zip: UnityFlow-Windows-VST3.zip
+          - name: macOS
+            os: macos-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            zip: UnityFlow-macOS-VST3.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build ${{ matrix.cmake_args }} 2>&1 | tee configure.log
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
+
+      - name: Ad-hoc code sign (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --force --deep --sign - build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd build/UnityFlow_artefacts/Release/VST3
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "../../../../dist/${{ matrix.zip }}" UnityFlow.vst3
+          else
+            ditto -c -k --keepParent UnityFlow.vst3 "../../../../dist/${{ matrix.zip }}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.zip }}
+          path: dist/${{ matrix.zip }}
+
+      - name: Report build failure as an issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Build failed on **${{ matrix.name }}** — commit \`${GITHUB_SHA::7}\`, run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            echo
+            echo "### Errors"
+            echo '```'
+            (cat configure.log build.log 2>/dev/null | grep -iE "error|fatal" | cut -c1-400 | head -n 80) || true
+            echo '```'
+            echo "### Last lines"
+            echo '```'
+            (cat configure.log build.log 2>/dev/null | tail -n 40 | cut -c1-400) || true
+            echo '```'
+          } > report.md
+          gh issue create --repo "${{ github.repository }}" --title "Build failed: ${{ matrix.name }} (run ${{ github.run_number }})" --body-file report.md
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v1.0.${{ github.run_number }}" dist/*.zip \
+            --repo "${{ github.repository }}" \
+            --title "UnityFlow v1.0.${{ github.run_number }}" \
+            --notes "UnityFlow VST3 for Windows (x64) and macOS (Universal: Apple Silicon + Intel). See README for installation."
