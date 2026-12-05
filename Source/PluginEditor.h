@@ -2,57 +2,92 @@
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
-#include "UnityLookAndFeel.h"
-#include "Widgets.h"
+#include "gui/Theme.h"
+#include "gui/Widgets.h"
 
-class UnityFlowAudioProcessorEditor : public juce::AudioProcessorEditor,
-                                      private juce::Timer
+class UnityLookAndFeel : public juce::LookAndFeel_V4
 {
 public:
-    explicit UnityFlowAudioProcessorEditor (UnityFlowAudioProcessor&);
-    ~UnityFlowAudioProcessorEditor() override;
+    UnityLookAndFeel()
+    {
+        setColour (juce::PopupMenu::backgroundColourId, juce::Colour (0xff0d1117));
+        setColour (juce::PopupMenu::textColourId, juce::Colour (0xffc9d1dc));
+        setColour (juce::PopupMenu::headerTextColourId, theme::textDim);
+        setColour (juce::PopupMenu::highlightedBackgroundColourId, theme::accentA.withAlpha (0.18f));
+        setColour (juce::PopupMenu::highlightedTextColourId, theme::text);
+        setColour (juce::TooltipWindow::backgroundColourId, juce::Colour (0xff0d1117));
+        setColour (juce::TooltipWindow::textColourId, theme::text);
+        setColour (juce::TooltipWindow::outlineColourId, juce::Colours::white.withAlpha (0.12f));
+    }
+
+    juce::Font getPopupMenuFont() override { return theme::medium (12.0f); }
+
+    void drawPopupMenuBackground (juce::Graphics& g, int width, int height) override
+    {
+        g.fillAll (findColour (juce::PopupMenu::backgroundColourId));
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.drawRect (0, 0, width, height, 1);
+    }
+
+    void drawPopupMenuSectionHeaderWithOptions (juce::Graphics& g, const juce::Rectangle<int>& area,
+                                                const juce::String& sectionName, const juce::PopupMenu::Options&) override
+    {
+        g.setFont (theme::caps (8.5f, 0.2f));
+        g.setColour (theme::textDim);
+        g.drawText (sectionName, area.reduced (12, 0).withTrimmedTop (4), juce::Justification::centredLeft, false);
+    }
+};
+
+class UnityFlowEditor : public juce::AudioProcessorEditor,
+                        private juce::Timer
+{
+public:
+    explicit UnityFlowEditor (UnityFlowProcessor&);
+    ~UnityFlowEditor() override;
 
     void paint (juce::Graphics&) override;
     void resized() override;
 
-    static constexpr int baseWidth  = 820;
-    static constexpr int baseHeight = 500;
-
 private:
     void timerCallback() override;
     void paintPanel (juce::Graphics&);
-    void layoutPanel();
+    void paintPanelOver (juce::Graphics&);
+    void showPresetMenu();
+    int currentPreset() const;
 
     struct Panel : public juce::Component
     {
-        std::function<void (juce::Graphics&)> onPaint;
+        std::function<void (juce::Graphics&)> onPaint, onPaintOver;
         void paint (juce::Graphics& g) override { if (onPaint) onPaint (g); }
+        void paintOverChildren (juce::Graphics& g) override { if (onPaintOver) onPaintOver (g); }
     };
 
-    UnityFlowAudioProcessor& proc;
+    UnityFlowProcessor& proc;
+
+    // Order matters: fonts outlive the LookAndFeel, which outlives the components.
+    juce::SharedResourcePointer<theme::Fonts> fonts;
     UnityLookAndFeel lnf;
     Panel panel;
 
-    LevelMeter  inMeter  { "IN" };
-    LevelMeter  outMeter { "OUT" };
+    PresetButton presetButton;
+    BypassButton bypassButton;
     HistoryView history;
-    GainDisplay gainDisplay;
+    MeterView meterIn { "IN", true }, meterOut { "OUT", false };
+    AutoKnob targetKnob, thresholdKnob;
+    PillButton targetPill { theme::accentA }, thresholdPill { theme::amber };
+    AnalyzeButton analyzeButton;
+    juce::TextButton gainTitleHit;
+    juce::TooltipWindow tooltips { this, 700 };
 
-    Knob targetKnob;
-    Knob rangeKnob;
-    Knob gateKnob;
-    Knob outputKnob;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, targetAutoAtt, thrAutoAtt;
 
-    SegmentedControl speedSeg;
-    SegmentedControl modeSeg;
+    // live values (message thread)
+    int dispMode = 0;
+    float gainDb = 0.f, inRms = -150.f, outRms = -150.f, outPeakHold = -150.f;
+    int outPeakFrames = 0;
+    float targetDb = -150.f, thresholdDb = -50.f, noiseDb = -150.f, refDb = -150.f, deltaDb = 0.f, progress = 0.f;
+    bool analyzing = false, locked = false, hasRef = false, bypassed = false, targetAuto = true, thrAuto = true;
+    float pulse = 0.f;
 
-    juce::TextButton freezeButton { "FREEZE" };
-    juce::TextButton bypassButton { "BYPASS" };
-    std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> freezeAtt, bypassAtt;
-
-    juce::String statusText { "ADAPTING" };
-    juce::Colour statusColour { UF::accentA };
-    float pulse = 0.0f;
-
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UnityFlowAudioProcessorEditor)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UnityFlowEditor)
 };
