@@ -1,0 +1,590 @@
+#pragma once
+
+// UnityFlow — Unity leveling engine (Peace Audio Labs)
+//
+// Header-only, no JUCE dependency, no allocation inside process().
+//
+//  * Measures programme level with a 300 ms rectangular RMS (AES17: a sine
+//    reads its peak value), exactly like Peace Monitor.
+//  * Learns the track's own average level (ANALYZE, auto-stop) or follows it
+//    live, and rides the gain around it so the track comes out at the SAME
+//    average level it went in ("unity"), only more even.
+//  * Auto threshold from the measured noise floor: silence, breaths and noise
+//    never move the gain (and never count in the averages).
+//  * Adaptive response, slew-limited musical gain moves.
+//  * Peak guard: boosts are reduced so peaks stay under -1 dBFS; a 1.5 ms
+//    look-ahead safety limiter at -0.3 dBFS catches anything left.
+//  * Click-free bypass with constant latency.
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cmath>
+#include <vector>
+
+namespace uf
+{
+
+struct Settings
+{
+    bool  targetAuto = true;   // unity: target = the track's own level
+    float targetDb   = -18.0f; // manual target (dBFS RMS, AES17)
+    bool  thrAuto    = true;
+    float thrDb      = -50.0f; // manual threshold
+    int   style      = 1;      // 0 fast, 1 medium, 2 slow, 3 gentle
+    float rangeDb    = 10.0f;  // max correction +/-
+    bool  bypass     = false;
+};
+
+struct Readings
+{
+    std::atomic<float> inRmsDb[2], outRmsDb[2];      // per channel, AES17 300 ms
+    std::atomic<float> inPeak[2], outPeak[2];        // linear, max since last read
+    std::atomic<float> inRmsStereoDb { -150.f }, outRmsStereoDb { -150.f };
+    std::atomic<float> gainDb { 0.f };               // gain currently applied (incl. trim/guard)
+    std::atomic<float> targetDb { -150.f };          // effective target
+    std::atomic<float> thresholdDb { -50.f };        // effective threshold
+    std::atomic<float> noiseFloorDb { -150.f };
+    std::atomic<float> referenceDb { -150.f };       // learned reference (auto target)
+    std::atomic<bool>  hasReference { false };
+    std::atomic<bool>  referenceLocked { false };
+    std::atomic<bool>  analyzing { false };
+    std::atomic<float> progress { 0.f };             // 0..1 while analyzing
+    std::atomic<bool>  guardActive { false };
+    std::atomic<bool>  limiting { false };
+    std::atomic<float> deltaDb { 0.f };              // long-term output - input (auto target)
+    std::atomic<bool>  gated { true };
+    std::atomic<int>   responseIndex { 1 };          // 0 fast .. 3 gentle (effective)
+
+    Readings()
+    {
+        for (int c = 0; c < 2; ++c)
+        {
+            inRmsDb[c] = outRmsDb[c] = -150.f;
+            inPeak[c] = outPeak[c] = 0.f;
+        }
+    }
+};
+
+class Engine
+{
+public:
+    Engine() = default;
+
+    // ------------------------------------------------------------------ setup
+    void prepare (double sampleRate, int numChannels)
+    {
+        fs = sampleRate > 1000.0 ? sampleRate : 44100.0;
+        channels = std::clamp (numChannels, 1, 2);
+        subLen = std::max (1, (int) std::lround (fs * 0.01));          // 10 ms
+        lookahead = std::max (1, (int) std::lround (fs * 0.0015));     // 1.5 ms limiter
+        delayLen = std::max (1, (int) std::lround (fs * kRideLookahead)); // gain decided ahead
+
+        for (auto& d : delay)
+            d.assign ((size_t) delayLen, 0.0f);
+        for (auto& d : limDelay)
+            d.assign ((size_t) lookahead, 0.0f);
+
+        dqVal.assign ((size_t) (lookahead + 2), 1.0f);
+        dqIdx.assign ((size_t) (lookahead + 2), 0);
+
+        limAttack = 1.0 - std::exp (-1.0 / std::max (1.0, lookahead / 4.0));
+        limRelease = 1.0 - std::exp (-1.0 / (0.08 * fs));
+        gainSmooth = 1.0 - std::exp (-1.0 / (0.005 * fs));
+        wetCoef = 1.0 - std::exp (-1.0 / (0.03 * fs));
+
+        reset();
+    }
+
+    int getLatencySamples() const noexcept { return delayLen + lookahead; }
+
+    void reset()
+    {
+        for (auto& d : delay) std::fill (d.begin(), d.end(), 0.0f);
+        for (auto& d : limDelay) std::fill (d.begin(), d.end(), 0.0f);
+        delayPos = 0; limPos = 0;
+        dqHead = dqTail = 0;
+        sampleCounter = 0;
+
+        for (auto& r : rmsRingIn)  r.fill (0.0);
+        for (auto& r : rmsRingOut) r.fill (0.0);
+        rmsPos = 0; rmsFilled = 0;
+        accIn = { 0.0, 0.0 }; accOut = { 0.0, 0.0 };
+        pkIn = { 0.f, 0.f }; pkOut = { 0.f, 0.f };
+        subPos = 0;
+
+        levelRing.fill (-150.f);
+        levelPos = 0; levelCount = 0; percentileTick = 0;
+        autoThr = -50.f; noiseFloor = -150.f;
+
+        detPow = 0.0; varMean = -30.0; varVar = 9.0;
+        gStar = 0.0; gBlock = 0.0; gSample = 0.0;
+        gRide = 0.0; trim = 0.0; pinLT = poutLT = trimCount = trimN = 0.0; pinD = poutD = dCount = 0.0;
+        pkEnvDb = -150.0; lastMaxBoost = 60.0;
+        powHist.fill (0.0); actHist.fill (0); powHistPos = 0;
+        limGain = 1.0;
+        wet = lastSettings.bypass ? 0.0 : 1.0;
+        gatedNow = true;
+    }
+
+    // ------------------------------------------------------------- UI commands
+    /** Start (or restart) the automatic analysis. Thread-safe. */
+    void requestAnalyze() noexcept       { cmdAnalyze.store (true); }
+    /** Cancel a running analysis without changing the reference. */
+    void cancelAnalyze() noexcept        { cmdCancel.store (true); }
+    /** Restore a saved reference (from the session). Thread-safe. */
+    void restoreReference (float db, bool isLocked, float weight = 1500.0f) noexcept
+    {
+        pendingRefWeight.store (weight);
+        pendingRefDb.store (db);
+        pendingRefLocked.store (isLocked);
+        cmdRestore.store (true);
+    }
+
+    Readings readings;
+
+    // ---------------------------------------------------------------- process
+    void process (float* const* ch, int numCh, int numSamples, const Settings& s)
+    {
+        lastSettings = s;
+        numCh = std::clamp (numCh, 1, channels);
+        if (numSamples <= 0)
+            return;
+
+        handleCommands();
+        setupStyle (s.style);
+
+        const float ceilLin = 0.96605f;            // -0.3 dBFS
+        const double wetTarget = s.bypass ? 0.0 : 1.0;
+
+        for (int i = 0; i < numSamples; ++i)
+        {
+            // ---------------- input analysis
+            float x[2] = { ch[0][i], numCh > 1 ? ch[1][i] : ch[0][i] };
+            for (int c = 0; c < numCh; ++c)
+            {
+                accIn[(size_t) c] += (double) x[c] * x[c];
+                pkIn[(size_t) c] = std::max (pkIn[(size_t) c], std::abs (x[c]));
+            }
+
+            // ---------------- gain (smoothed per sample), decided 250 ms ahead
+            gSample += gainSmooth * (gBlock - gSample);
+            const double gLin = std::pow (10.0, gSample / 20.0);
+            wet += wetCoef * (wetTarget - wet);
+            const double gEff = 1.0 + wet * (gLin - 1.0);
+
+            float y1[2] = { 0.0f, 0.0f };
+            float peakScaled = 0.0f;
+            for (int c = 0; c < numCh; ++c)
+            {
+                auto& d = delay[(size_t) c];
+                const float xa = d[(size_t) delayPos];       // input, ride look-ahead ago
+                d[(size_t) delayPos] = x[c];
+                y1[c] = (float) (xa * gEff);
+                peakScaled = std::max (peakScaled, std::abs (y1[c]));
+            }
+
+            // ---------------- 1.5 ms look-ahead safety limiter (stereo linked)
+            const float need = peakScaled > ceilLin ? ceilLin / peakScaled : 1.0f;
+            pushNeed (need);
+            const double limTarget = windowMin();
+            if (limTarget < limGain) limGain += limAttack * (limTarget - limGain);
+            else                     limGain += limRelease * (limTarget - limGain);
+            if (limGain < 0.999) limitingFlag = true;
+            const double limEff = 1.0 + wet * (limGain - 1.0);
+
+            for (int c = 0; c < numCh; ++c)
+            {
+                auto& b = limDelay[(size_t) c];
+                const float y2 = b[(size_t) limPos];
+                b[(size_t) limPos] = y1[c];
+                float y = (float) (y2 * limEff);
+                if (! s.bypass) y = std::clamp (y, -ceilLin, ceilLin);   // final safety
+                ch[c][i] = y;
+                accOut[(size_t) c] += (double) y * y;
+                pkOut[(size_t) c] = std::max (pkOut[(size_t) c], std::abs (y));
+            }
+            limPos = (limPos + 1) % lookahead;
+            delayPos = (delayPos + 1) % delayLen;
+            ++sampleCounter;
+
+            if (++subPos >= subLen)
+            {
+                subPos = 0;
+                onSubBlock (s, numCh);
+            }
+        }
+
+        // a mono bus feeding 2 meters: mirror
+        if (numCh == 1)
+        {
+            readings.inRmsDb[1].store (readings.inRmsDb[0].load());
+            readings.outRmsDb[1].store (readings.outRmsDb[0].load());
+        }
+    }
+
+    // test helpers / state
+    double getGainDb() const noexcept { return gSample; }
+    float getReferenceWeight() const noexcept { return (float) refCount; }
+
+private:
+    // ---------------------------------------------------------- sub-block (10 ms)
+    void onSubBlock (const Settings& s, int numCh)
+    {
+        // ---- 300 ms RMS (30 x 10 ms), AES17
+        double pIn = 0.0, pOut = 0.0;
+        for (int c = 0; c < numCh; ++c)
+        {
+            const double mi = accIn[(size_t) c] / subLen;
+            const double mo = accOut[(size_t) c] / subLen;
+            rmsRingIn[(size_t) c][(size_t) rmsPos] = mi;
+            rmsRingOut[(size_t) c][(size_t) rmsPos] = mo;
+            accIn[(size_t) c] = accOut[(size_t) c] = 0.0;
+            pIn += mi; pOut += mo;
+        }
+        pIn /= numCh; pOut /= numCh;                        // this 10 ms block (stereo average)
+        rmsPos = (rmsPos + 1) % kRms;
+        rmsFilled = std::min (rmsFilled + 1, kRms);
+
+        double e300In[2] = { 0, 0 }, e300Out[2] = { 0, 0 };
+        for (int c = 0; c < numCh; ++c)
+        {
+            for (int k = 0; k < rmsFilled; ++k)
+            {
+                e300In[c] += rmsRingIn[(size_t) c][(size_t) k];
+                e300Out[c] += rmsRingOut[(size_t) c][(size_t) k];
+            }
+            e300In[c] /= rmsFilled; e300Out[c] /= rmsFilled;
+            readings.inRmsDb[c].store (powToDb (e300In[c]));
+            readings.outRmsDb[c].store (powToDb (e300Out[c]));
+        }
+        double p300 = 0.0, p300Out = 0.0;
+        for (int c = 0; c < numCh; ++c) { p300 += e300In[c]; p300Out += e300Out[c]; }
+        p300 /= numCh; p300Out /= numCh;
+        const float levelDb = powToDb (p300);
+        readings.inRmsStereoDb.store (levelDb);
+        readings.outRmsStereoDb.store (powToDb (p300Out));
+
+        // ---- peaks (UI consumes with exchange)
+        for (int c = 0; c < numCh; ++c)
+        {
+            atomicMax (readings.inPeak[c], pkIn[(size_t) c]);
+            atomicMax (readings.outPeak[c], pkOut[(size_t) c]);
+        }
+        if (numCh == 1) { atomicMax (readings.inPeak[1], pkIn[0]); atomicMax (readings.outPeak[1], pkOut[0]); }
+        const float blockPeak = std::max (pkIn[0], numCh > 1 ? pkIn[1] : 0.0f);
+        pkIn = { 0.f, 0.f }; pkOut = { 0.f, 0.f };
+
+        // ---- noise floor / auto threshold (8 s history, every 100 ms)
+        levelRing[(size_t) levelPos] = levelDb;
+        levelPos = (levelPos + 1) % kLevels;
+        levelCount = std::min (levelCount + 1, kLevels);
+        if (++percentileTick >= 10)
+        {
+            percentileTick = 0;
+            updateAutoThreshold();
+        }
+        const double thr = s.thrAuto ? autoThr : s.thrDb;
+        readings.thresholdDb.store ((float) thr);
+        readings.noiseFloorDb.store (noiseFloor);
+
+        const bool active = levelDb > thr && rmsFilled >= 10;
+        // history ring (oldest entry = the input behind the audio leaving now)
+        const double pInOld = powHist[(size_t) powHistPos];
+        const bool activeOld = actHist[(size_t) powHistPos] != 0;
+        powHist[(size_t) powHistPos] = pIn;
+        actHist[(size_t) powHistPos] = active ? 1 : 0;
+        powHistPos = (powHistPos + 1) % kPowHist;
+        gatedNow = ! active;
+        readings.gated.store (gatedNow);
+
+        // ---- reference learning
+        if (analyzing)
+        {
+            if (active)
+            {
+                anaSum += pIn; ++anaCount;
+                if (anaCount % 50 == 0)
+                {
+                    anaHist[(size_t) anaHistPos] = powToDb (anaSum / anaCount);
+                    anaHistPos = (anaHistPos + 1) % kAnaHist;
+                    anaHistCount = std::min (anaHistCount + 1, kAnaHist);
+                }
+                bool stable = false;
+                if (anaHistCount >= kAnaHist)
+                {
+                    float lo = 1e9f, hi = -1e9f;
+                    for (float v : anaHist) { lo = std::min (lo, v); hi = std::max (hi, v); }
+                    stable = (hi - lo) <= 0.2f;
+                }
+                if ((anaCount >= kAnaMin && stable) || anaCount >= kAnaMax)
+                {
+                    reference = powToDb (anaSum / anaCount);
+                    refSum = anaSum; refCount = anaCount;
+                    hasRef = true; locked = true; analyzing = false;
+                    progressShown = 1.0f;
+                }
+                else
+                {
+                    // 0-70 %: first 5 s of signal; 70-99 %: waiting for a stable reading (max 15 s)
+                    const float p = anaCount < kAnaMin ? 0.7f * (float) anaCount / (float) kAnaMin
+                                                       : 0.7f + 0.29f * (float) (anaCount - kAnaMin) / (float) (kAnaMax - kAnaMin);
+                    progressShown = std::min (0.99f, std::max (progressShown, p));
+                }
+            }
+        }
+        else if (active)
+        {
+            // keep integrating the whole song (like an integrated meter), so the
+            // reference converges to the track's true overall average
+            refSum += pIn; refCount += 1.0;
+            capWeights (refSum, refCount);
+            if (refCount > 150.0) { reference = powToDb (refSum / refCount); hasRef = true; }
+        }
+
+        readings.analyzing.store (analyzing);
+        readings.progress.store (analyzing ? progressShown : (locked ? 1.0f : 0.0f));
+        readings.referenceLocked.store (locked);
+        readings.hasReference.store (hasRef);
+        readings.referenceDb.store (hasRef ? (float) reference : -150.f);
+
+        // ---- target
+        const bool haveTarget = s.targetAuto ? hasRef : true;
+        const double target = s.targetAuto ? reference : (double) s.targetDb;
+        readings.targetDb.store (haveTarget ? (float) target : -150.f);
+
+        // ---- level detector with adaptive response
+        if (active)
+        {
+            const double va = 0.01 / 4.0;                    // ~4 s variability estimate
+            varMean += va * (levelDb - varMean);
+            const double dev = levelDb - varMean;
+            varVar += va * (dev * dev - varVar);
+        }
+        const double stdDb = std::sqrt (std::max (0.0, varVar));
+        const double adapt = std::clamp (1.25 - 0.05 * stdDb, 0.6, 1.25);
+        int respIdx = styleIndex;
+        if (styleIndex == 1) respIdx = adapt < 0.8 ? 0 : (adapt > 1.15 ? 2 : 1);
+        readings.responseIndex.store (respIdx);
+
+        const double detA = 1.0 - std::exp (-0.01 / (detTau * adapt));
+        if (detPow <= 0.0) detPow = p300;
+        detPow += detA * (p300 - detPow);
+        const double detDb = powToDb (detPow);
+
+        // ---- desired correction (held while gated)
+        if (active && haveTarget)
+        {
+            double g = target - detDb;
+            const double db = 0.75;                           // soft dead band
+            g = std::abs (g) < db ? 0.0 : g - std::copysign (db, g);
+            gStar = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
+        }
+        else if (! haveTarget)
+            gStar = 0.0;
+
+        // ---- smooth + slew-limit the correction
+        const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt));
+        double next = gRide + ga * (gStar - gRide);
+        const double up = slewDbPerSec * 0.01, down = up * 2.0;
+        next = std::clamp (next, gRide - down, gRide + up);
+        gRide = next;
+
+        // ---- unity trim: long-term output average == input average
+        if (s.targetAuto && active && haveTarget)
+        {
+            // Closed loop on the REAL output, time-aligned with the input that
+            // produced it (250 ms look-ahead): long-term output == input.
+            const double pInAligned = pInOld;
+            const bool alignedActive = activeOld;
+            trimCount += 1.0;
+            if (alignedActive && trimCount > 100.0)
+            {
+                // Whole-song memory (cumulative, sliding after 3 min) so sections inside
+                // the song are still evened out; the current trim is divided out of the
+                // measured output, so there is no wind-up.
+                pinLT += pInAligned; poutLT += pOut / dbToPow (trimApplied); trimN += 1.0;
+                if (trimN > kCap) { const double k = kCap / trimN; pinLT *= k; poutLT *= k; trimN = kCap; }
+                const double want = std::clamp ((double) powToDb (pinLT) - powToDb (poutLT), -6.0, 6.0);
+                trim += (1.0 - std::exp (-0.01 / 3.0)) * (want - trim);
+            }
+        }
+        else if (! s.targetAuto)
+            trim += 0.01 * (0.0 - trim);
+
+        double gTotal = gRide + trim;
+
+        // ---- peak guard: boosts never push peaks over -1 dBFS
+        const double pkDb = blockPeak > 1e-9f ? 20.0 * std::log10 ((double) blockPeak) : -150.0;
+        pkEnvDb = std::max (pkDb, pkEnvDb - 0.067);
+        const double maxBoost = -1.0 - pkEnvDb;
+        lastMaxBoost = maxBoost;
+        double gApplied = gTotal;
+        if (gTotal > 0.0)
+            gApplied = std::min (gTotal, std::max (0.0, maxBoost));
+        readings.guardActive.store (! s.bypass && gTotal > gApplied + 0.1);
+
+        gBlock = gApplied;
+        trimApplied = (s.targetAuto ? trim : 0.0);
+        readings.gainDb.store (s.bypass ? 0.0f : (float) gSample);
+
+        // ---- delta (final output vs the input that produced it, active blocks only)
+        if (activeOld && ! s.bypass)
+        {
+            pinD += pInOld; poutD += pOut; dCount += 1.0;
+            if (dCount > kCap) { const double k = kCap / dCount; pinD *= k; poutD *= k; dCount = kCap; }
+            readings.deltaDb.store ((float) (powToDb (poutD) - powToDb (pinD)));
+        }
+
+        readings.limiting.store (limitingFlag);
+        limitingFlag = false;
+    }
+
+    void updateAutoThreshold()
+    {
+        if (levelCount < 200)                       // < 2 s of audio: safe default
+        {
+            autoThr += 0.2 * (-50.0 - autoThr);
+            return;
+        }
+        std::copy (levelRing.begin(), levelRing.begin() + levelCount, scratch.begin());
+        auto first = scratch.begin(), last = scratch.begin() + levelCount;
+        auto p10 = first + (levelCount * 10) / 100;
+        std::nth_element (first, p10, last);
+        const float nf = *p10;
+        auto p70 = first + (levelCount * 70) / 100;
+        std::nth_element (first, p70, last);
+        const float prog = *p70;
+        noiseFloor = nf;
+        const double want = std::clamp ((double) std::min (nf + 12.0f, prog - 20.0f), -70.0, -30.0);
+        autoThr += 0.1 * (want - autoThr);
+    }
+
+    void handleCommands()
+    {
+        if (cmdRestore.exchange (false))
+        {
+            reference = pendingRefDb.load();
+            locked = pendingRefLocked.load();
+            hasRef = locked;
+            refCount = locked ? std::max (1.0, (double) pendingRefWeight.load()) : 0.0;
+            refSum = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) * refCount : 0.0;
+            analyzing = false;
+            progressShown = locked ? 1.0f : 0.0f;
+        }
+        if (cmdCancel.exchange (false))
+        {
+            analyzing = false;
+            progressShown = 0.0f;
+        }
+        if (cmdAnalyze.exchange (false))
+        {
+            analyzing = true;
+            locked = false;
+            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0;
+            pinLT = poutLT = trimCount = trimN = 0.0;
+            anaHist.fill (0.f); anaHistPos = 0; anaHistCount = 0;
+            progressShown = 0.0f;
+        }
+    }
+
+    void setupStyle (int style)
+    {
+        style = std::clamp (style, 0, 3);
+        if (style == styleIndex) return;
+        styleIndex = style;
+        //                     fast  medium slow  gentle
+        static constexpr double det[]  { 0.5,  0.9,  1.6,  1.6 };
+        static constexpr double gain[] { 0.35, 0.6,  1.2,  1.0 };
+        static constexpr double slew[] { 24.0, 12.0, 6.0,  4.0 };
+        detTau = det[style]; gainTau = gain[style]; slewDbPerSec = slew[style];
+    }
+
+    // --------------------------------------------------- limiter window min (O(1))
+    void pushNeed (float v)
+    {
+        const int cap = (int) dqVal.size();
+        while (dqTail != dqHead && dqVal[(size_t) ((dqTail - 1 + cap) % cap)] >= v)
+            dqTail = (dqTail - 1 + cap) % cap;
+        dqVal[(size_t) dqTail] = v;
+        dqIdx[(size_t) dqTail] = sampleCounter;
+        dqTail = (dqTail + 1) % cap;
+        while (dqIdx[(size_t) dqHead] <= sampleCounter - (long long) lookahead - 1)
+            dqHead = (dqHead + 1) % cap;
+    }
+    double windowMin() const { return dqVal[(size_t) dqHead]; }
+
+    static float powToDb (double p) noexcept
+    {
+        return p > 1.0e-15 ? (float) (10.0 * std::log10 (p) + 3.0103) : -150.0f;   // AES17
+    }
+    static void capWeights (double& sum, double& count) noexcept
+    {
+        if (count > kCap) { sum *= kCap / count; count = kCap; }
+    }
+    static double dbToPow (double db) noexcept { return std::pow (10.0, db / 10.0); }
+    static void atomicMax (std::atomic<float>& a, float v) noexcept
+    {
+        float cur = a.load();
+        while (v > cur && ! a.compare_exchange_weak (cur, v)) {}
+    }
+
+    // ---------------------------------------------------------------- members
+    static constexpr double kRideLookahead = 0.25;     // seconds
+    static constexpr int kPowHist = 25;                // 250 ms of 10 ms blocks
+    static constexpr double kCap = 18000.0;            // 3 min of 10 ms blocks, then sliding
+    static constexpr int kRms = 30, kLevels = 800, kAnaHist = 6, kAnaMin = 500, kAnaMax = 1500;
+
+    double fs = 44100.0;
+    int channels = 2, subLen = 441, lookahead = 66, delayLen = 67;
+    long long sampleCounter = 0;
+
+    std::array<std::vector<float>, 2> delay, limDelay;
+    int delayPos = 0, limPos = 0;
+    std::vector<float> dqVal;
+    std::vector<long long> dqIdx;
+    int dqHead = 0, dqTail = 0;
+    double limGain = 1.0, limAttack = 0.1, limRelease = 0.001;
+    bool limitingFlag = false;
+
+    std::array<std::array<double, kRms>, 2> rmsRingIn {}, rmsRingOut {};
+    int rmsPos = 0, rmsFilled = 0, subPos = 0;
+    std::array<double, 2> accIn { 0, 0 }, accOut { 0, 0 };
+    std::array<float, 2> pkIn { 0, 0 }, pkOut { 0, 0 };
+
+    std::array<float, kLevels> levelRing {}, scratch {};
+    int levelPos = 0, levelCount = 0, percentileTick = 0;
+    double autoThr = -50.0;
+    float noiseFloor = -150.0f;
+
+    // reference
+    bool analyzing = true;          // a new instance analyzes by itself
+    bool locked = false, hasRef = false;
+    double reference = -150.0, anaSum = 0.0, refSum = 0.0, refCount = 0.0;
+    int anaCount = 0;
+    std::array<float, kAnaHist> anaHist {};
+    int anaHistPos = 0, anaHistCount = 0;
+    float progressShown = 0.0f;
+
+    // ride
+    int styleIndex = -1;
+    double detTau = 0.8, gainTau = 0.6, slewDbPerSec = 12.0;
+    double detPow = 0.0, varMean = -30.0, varVar = 9.0;
+    double gStar = 0.0, gRide = 0.0, gBlock = 0.0, gSample = 0.0;
+    double trimApplied = 0.0, trim = 0.0, pinLT = 0.0, poutLT = 0.0, trimCount = 0.0, trimN = 0.0, pinD = 0.0, poutD = 0.0, dCount = 0.0;
+    double pkEnvDb = -150.0, lastMaxBoost = 60.0;
+    std::array<double, kPowHist> powHist {};
+    std::array<char, kPowHist> actHist {};
+    int powHistPos = 0;
+    double gainSmooth = 0.01, wet = 1.0, wetCoef = 0.001;
+    bool gatedNow = true;
+
+    std::atomic<bool> cmdAnalyze { false }, cmdCancel { false }, cmdRestore { false };
+    std::atomic<float> pendingRefDb { -150.f };
+    std::atomic<bool> pendingRefLocked { false };
+    std::atomic<float> pendingRefWeight { 1500.f };
+
+    Settings lastSettings;
+};
+
+} // namespace uf

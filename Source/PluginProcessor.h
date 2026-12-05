@@ -1,31 +1,53 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
-#include <atomic>
-#include "UnityFlowEngine.h"
+#include "dsp/UnityEngine.h"
 
 namespace ParamIDs
 {
-    inline constexpr const char* target = "target";
-    inline constexpr const char* range  = "range";
-    inline constexpr const char* gate   = "gate";
-    inline constexpr const char* output = "output";
-    inline constexpr const char* speed  = "speed";
-    inline constexpr const char* mode   = "mode";
-    inline constexpr const char* freeze = "freeze";
-    inline constexpr const char* bypass = "bypass";
+    inline constexpr const char* preset     = "preset";
+    inline constexpr const char* targetAuto = "targetAuto";
+    inline constexpr const char* target     = "target";
+    inline constexpr const char* thrAuto    = "thresholdAuto";
+    inline constexpr const char* threshold  = "threshold";
+    inline constexpr const char* bypass     = "bypass";
 }
 
-class UnityFlowAudioProcessor : public juce::AudioProcessor
+/** Presets: grouped list, each one sets the engine's response style and range. */
+struct PresetInfo
+{
+    const char* name;
+    const char* group;   // nullptr = no group (Default)
+    int style;           // 0 fast, 1 medium, 2 slow, 3 gentle
+    float rangeDb;
+};
+
+inline constexpr PresetInfo kPresets[] = {
+    { "Default",        nullptr,              1, 10.0f },
+    { "Rap Vocal",      "VOCALS",             0, 12.0f },
+    { "Sung Vocal",     "VOCALS",             1, 10.0f },
+    { "Backing Vocals", "VOCALS",             2,  9.0f },
+    { "Kick",           "DRUMS & PERCUSSION", 3,  4.0f },
+    { "Snare",          "DRUMS & PERCUSSION", 3,  4.0f },
+    { "Hi-Hat",         "DRUMS & PERCUSSION", 3,  4.0f },
+    { "Percussion",     "DRUMS & PERCUSSION", 3,  4.0f },
+    { "Bass / 808",     "INSTRUMENTS",        2,  6.0f },
+    { "Pads",           "INSTRUMENTS",        2,  8.0f },
+    { "Rhythm Guitar",  "INSTRUMENTS",        1,  8.0f },
+    { "Lead Guitar",    "INSTRUMENTS",        1, 10.0f },
+    { "Plucks",         "INSTRUMENTS",        0, 12.0f },
+};
+inline constexpr int kNumPresets = (int) (sizeof (kPresets) / sizeof (kPresets[0]));
+
+class UnityFlowProcessor : public juce::AudioProcessor
 {
 public:
-    UnityFlowAudioProcessor();
-    ~UnityFlowAudioProcessor() override = default;
+    UnityFlowProcessor();
+    ~UnityFlowProcessor() override = default;
 
     void prepareToPlay (double sampleRate, int samplesPerBlock) override;
     void releaseResources() override {}
     bool isBusesLayoutSupported (const BusesLayout& layouts) const override;
-
     void processBlock (juce::AudioBuffer<float>&, juce::MidiBuffer&) override;
     using AudioProcessor::processBlock;
 
@@ -36,7 +58,7 @@ public:
     bool acceptsMidi() const override { return false; }
     bool producesMidi() const override { return false; }
     bool isMidiEffect() const override { return false; }
-    double getTailLengthSeconds() const override { return 0.0; }
+    double getTailLengthSeconds() const override { return 0.3; }
 
     int getNumPrograms() override { return 1; }
     int getCurrentProgram() override { return 0; }
@@ -50,26 +72,22 @@ public:
     juce::AudioProcessorParameter* getBypassParameter() const override { return bypassParam; }
 
     static juce::AudioProcessorValueTreeState::ParameterLayout createLayout();
-    juce::AudioProcessorValueTreeState apvts;
 
-    // Meter values, written on the audio thread, read by the UI.
-    std::atomic<float> meterIn   { -120.0f };
-    std::atomic<float> meterOut  { -120.0f };
-    std::atomic<float> meterGain { 0.0f };
-    std::atomic<bool>  meterGated { true };
+    juce::AudioProcessorValueTreeState apvts;
+    uf::Engine engine;
+
+    uf::Readings& readings() noexcept { return engine.readings; }
+    void requestAnalyze() noexcept    { engine.requestAnalyze(); }
+    void cancelAnalyze() noexcept     { engine.cancelAnalyze(); }
 
 private:
-    UnityFlowEngine engine;
-
+    std::atomic<float>* pPreset = nullptr;
+    std::atomic<float>* pTargetAuto = nullptr;
     std::atomic<float>* pTarget = nullptr;
-    std::atomic<float>* pRange  = nullptr;
-    std::atomic<float>* pGate   = nullptr;
-    std::atomic<float>* pOutput = nullptr;
-    std::atomic<float>* pSpeed  = nullptr;
-    std::atomic<float>* pMode   = nullptr;
-    std::atomic<float>* pFreeze = nullptr;
+    std::atomic<float>* pThrAuto = nullptr;
+    std::atomic<float>* pThreshold = nullptr;
     std::atomic<float>* pBypass = nullptr;
     juce::AudioParameterBool* bypassParam = nullptr;
 
-    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UnityFlowAudioProcessor)
+    JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UnityFlowProcessor)
 };

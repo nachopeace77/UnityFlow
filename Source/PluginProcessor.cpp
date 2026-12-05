@@ -1,136 +1,126 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
 
-static juce::String dbString (float v, int)
+static juce::String dbText (float v, int)
 {
     return (v > 0.05f ? "+" : "") + juce::String (v, 1) + " dB";
 }
 
-juce::AudioProcessorValueTreeState::ParameterLayout UnityFlowAudioProcessor::createLayout()
+juce::AudioProcessorValueTreeState::ParameterLayout UnityFlowProcessor::createLayout()
 {
     using namespace juce;
+    AudioProcessorValueTreeState::ParameterLayout layout;
 
-    std::vector<std::unique_ptr<RangedAudioParameter>> params;
+    StringArray presetNames;
+    for (const auto& p : kPresets)
+        presetNames.add (p.name);
 
-    params.push_back (std::make_unique<AudioParameterFloat> (
-        ParameterID { ParamIDs::target, 1 }, "Target",
-        NormalisableRange<float> (-30.0f, -6.0f, 0.1f), -18.0f,
-        AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbString)));
-
-    params.push_back (std::make_unique<AudioParameterFloat> (
-        ParameterID { ParamIDs::range, 1 }, "Range",
-        NormalisableRange<float> (0.0f, 24.0f, 0.1f), 12.0f,
-        AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (
-            [] (float v, int) { return String::fromUTF8 ("\xc2\xb1") + String (v, 1) + " dB"; })));
-
-    params.push_back (std::make_unique<AudioParameterFloat> (
-        ParameterID { ParamIDs::gate, 1 }, "Gate",
-        NormalisableRange<float> (-80.0f, -20.0f, 0.5f), -50.0f,
-        AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbString)));
-
-    params.push_back (std::make_unique<AudioParameterFloat> (
-        ParameterID { ParamIDs::output, 1 }, "Output",
-        NormalisableRange<float> (-12.0f, 12.0f, 0.1f), 0.0f,
-        AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbString)));
-
-    params.push_back (std::make_unique<AudioParameterChoice> (
-        ParameterID { ParamIDs::speed, 1 }, "Speed", StringArray { "Slow", "Medium", "Fast" }, 1));
-
-    params.push_back (std::make_unique<AudioParameterChoice> (
-        ParameterID { ParamIDs::mode, 1 }, "Detection", StringArray { "RMS", "LUFS" }, 0));
-
-    params.push_back (std::make_unique<AudioParameterBool> (
-        ParameterID { ParamIDs::freeze, 1 }, "Freeze", false));
-
-    params.push_back (std::make_unique<AudioParameterBool> (
-        ParameterID { ParamIDs::bypass, 1 }, "Bypass", false));
-
-    return { params.begin(), params.end() };
+    layout.add (std::make_unique<AudioParameterChoice> (ParameterID { ParamIDs::preset, 1 }, "Preset", presetNames, 0));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::targetAuto, 1 }, "Target Auto", true));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::target, 1 }, "Target",
+                    NormalisableRange<float> (-42.0f, -6.0f, 0.1f), -18.0f,
+                    AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbText)));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::thrAuto, 1 }, "Threshold Auto", true));
+    layout.add (std::make_unique<AudioParameterFloat> (ParameterID { ParamIDs::threshold, 1 }, "Threshold",
+                    NormalisableRange<float> (-80.0f, -20.0f, 0.1f), -50.0f,
+                    AudioParameterFloatAttributes().withLabel ("dB").withStringFromValueFunction (dbText)));
+    layout.add (std::make_unique<AudioParameterBool> (ParameterID { ParamIDs::bypass, 1 }, "Bypass", false));
+    return layout;
 }
 
-UnityFlowAudioProcessor::UnityFlowAudioProcessor()
+UnityFlowProcessor::UnityFlowProcessor()
     : AudioProcessor (BusesProperties()
                         .withInput  ("Input",  juce::AudioChannelSet::stereo(), true)
                         .withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "UnityFlowState", createLayout())
 {
-    pTarget = apvts.getRawParameterValue (ParamIDs::target);
-    pRange  = apvts.getRawParameterValue (ParamIDs::range);
-    pGate   = apvts.getRawParameterValue (ParamIDs::gate);
-    pOutput = apvts.getRawParameterValue (ParamIDs::output);
-    pSpeed  = apvts.getRawParameterValue (ParamIDs::speed);
-    pMode   = apvts.getRawParameterValue (ParamIDs::mode);
-    pFreeze = apvts.getRawParameterValue (ParamIDs::freeze);
-    pBypass = apvts.getRawParameterValue (ParamIDs::bypass);
+    pPreset     = apvts.getRawParameterValue (ParamIDs::preset);
+    pTargetAuto = apvts.getRawParameterValue (ParamIDs::targetAuto);
+    pTarget     = apvts.getRawParameterValue (ParamIDs::target);
+    pThrAuto    = apvts.getRawParameterValue (ParamIDs::thrAuto);
+    pThreshold  = apvts.getRawParameterValue (ParamIDs::threshold);
+    pBypass     = apvts.getRawParameterValue (ParamIDs::bypass);
     bypassParam = dynamic_cast<juce::AudioParameterBool*> (apvts.getParameter (ParamIDs::bypass));
+
+    engine.prepare (44100.0, 2);
 }
 
-bool UnityFlowAudioProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
+bool UnityFlowProcessor::isBusesLayoutSupported (const BusesLayout& layouts) const
 {
     const auto out = layouts.getMainOutputChannelSet();
-
     if (out != juce::AudioChannelSet::mono() && out != juce::AudioChannelSet::stereo())
         return false;
-
     return out == layouts.getMainInputChannelSet();
 }
 
-void UnityFlowAudioProcessor::prepareToPlay (double sampleRate, int)
+void UnityFlowProcessor::prepareToPlay (double sampleRate, int)
 {
     engine.prepare (sampleRate, juce::jmax (getTotalNumInputChannels(), getTotalNumOutputChannels()));
-    setLatencySamples (0);
+    setLatencySamples (engine.getLatencySamples());
 }
 
-void UnityFlowAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
+void UnityFlowProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer&)
 {
     juce::ScopedNoDenormals noDenormals;
 
-    const int numIn  = getTotalNumInputChannels();
-    const int numOut = getTotalNumOutputChannels();
+    const int numIn = getTotalNumInputChannels(), numOut = getTotalNumOutputChannels();
+    for (int c = numIn; c < numOut; ++c)
+        buffer.clear (c, 0, buffer.getNumSamples());
 
-    for (int ch = numIn; ch < numOut; ++ch)
-        buffer.clear (ch, 0, buffer.getNumSamples());
+    const int presetIndex = juce::jlimit (0, kNumPresets - 1, (int) std::lround (pPreset->load()));
 
-    UnityFlowEngine::Params p;
-    p.targetDb = pTarget->load();
-    p.rangeDb  = pRange->load();
-    p.gateDb   = pGate->load();
-    p.outputDb = pOutput->load();
-    p.speed    = (int) std::lround (pSpeed->load());
-    p.mode     = (int) std::lround (pMode->load());
-    p.freeze   = pFreeze->load() > 0.5f;
-    p.bypass   = pBypass->load() > 0.5f;
+    uf::Settings s;
+    s.targetAuto = pTargetAuto->load() > 0.5f;
+    s.targetDb   = pTarget->load();
+    s.thrAuto    = pThrAuto->load() > 0.5f;
+    s.thrDb      = pThreshold->load();
+    s.style      = kPresets[presetIndex].style;
+    s.rangeDb    = s.targetAuto ? kPresets[presetIndex].rangeDb : 24.0f;
+    s.bypass     = pBypass->load() > 0.5f;
 
-    const int numCh = juce::jmin (numIn, buffer.getNumChannels());
-    engine.process (buffer.getArrayOfWritePointers(), numCh, buffer.getNumSamples(), p);
-
-    const float in = engine.getInputLevelDb();
-    meterIn.store (in);
-    meterGain.store (engine.getGainDb());
-    meterOut.store (in + engine.getAppliedDb());
-    meterGated.store (engine.isGated());
+    const int numCh = juce::jmin (numIn, buffer.getNumChannels(), 2);
+    if (numCh > 0)
+        engine.process (buffer.getArrayOfWritePointers(), numCh, buffer.getNumSamples(), s);
 }
 
-void UnityFlowAudioProcessor::getStateInformation (juce::MemoryBlock& destData)
+void UnityFlowProcessor::getStateInformation (juce::MemoryBlock& destData)
 {
     auto state = apvts.copyState();
+    auto& r = engine.readings;
+    const bool locked = r.referenceLocked.load();
+    state.setProperty ("refLocked", locked, nullptr);
+    state.setProperty ("refDb", (double) r.referenceDb.load(), nullptr);
+    state.setProperty ("refWeight", (double) engine.getReferenceWeight(), nullptr);
+
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
 }
 
-void UnityFlowAudioProcessor::setStateInformation (const void* data, int sizeInBytes)
+void UnityFlowProcessor::setStateInformation (const void* data, int sizeInBytes)
 {
     if (auto xml = getXmlFromBinary (data, sizeInBytes))
+    {
         if (xml->hasTagName (apvts.state.getType()))
-            apvts.replaceState (juce::ValueTree::fromXml (*xml));
+        {
+            auto tree = juce::ValueTree::fromXml (*xml);
+            const bool locked = (bool) tree.getProperty ("refLocked", false);
+            const float refDb = (float) (double) tree.getProperty ("refDb", -150.0);
+            const float weight = (float) (double) tree.getProperty ("refWeight", 1500.0);
+            apvts.replaceState (tree);
+
+            // A session saved with a learned reference keeps it: no new analysis.
+            if (locked && refDb > -140.0f)
+                engine.restoreReference (refDb, true, weight);
+        }
+    }
 }
 
-juce::AudioProcessorEditor* UnityFlowAudioProcessor::createEditor()
+juce::AudioProcessorEditor* UnityFlowProcessor::createEditor()
 {
-    return new UnityFlowAudioProcessorEditor (*this);
+    return new UnityFlowEditor (*this);
 }
 
 juce::AudioProcessor* JUCE_CALLTYPE createPluginFilter()
 {
-    return new UnityFlowAudioProcessor();
+    return new UnityFlowProcessor();
 }
