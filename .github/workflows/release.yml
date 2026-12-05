@@ -1,0 +1,140 @@
+name: Build UnityFlow
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+jobs:
+  engine-tests:
+    name: Engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build and run the offline engine tests
+        shell: bash
+        run: |
+          g++ -O2 -std=c++17 -ISource Tests/EngineTests.cpp -o engine-tests 2>&1 | tee build.log
+          ./engine-tests 2>&1 | tee tests.log
+
+      - name: Report failure as an issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Engine tests failed — commit \`${GITHUB_SHA::7}\`, run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            echo '```'
+            (cat build.log tests.log 2>/dev/null | grep -E "FAIL|error" | head -n 60) || true
+            echo '```'
+          } > report.md
+          gh issue create --repo "${{ github.repository }}" --title "Engine tests failed (run ${{ github.run_number }})" --body-file report.md
+
+  build:
+    name: Build + pluginval (${{ matrix.name }})
+    needs: engine-tests
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Windows
+            os: windows-latest
+            cmake_args: -A x64
+            zip: UnityFlow-Windows-VST3.zip
+          - name: macOS
+            os: macos-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            zip: UnityFlow-macOS-VST3.zip
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build ${{ matrix.cmake_args }} 2>&1 | tee configure.log
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
+
+      - name: Ad-hoc code sign (macOS)
+        if: runner.os == 'macOS'
+        run: codesign --force --deep --sign - build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3
+
+      - name: Validate with pluginval (load/unload, editor open/close, state, processing)
+        shell: bash
+        run: |
+          PLUGIN="build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3"
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_Windows.zip
+            7z x -y pv.zip -opv > /dev/null
+            PV="pv/pluginval.exe"
+          else
+            curl -sSL -o pv.zip https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_macOS.zip
+            unzip -q -o pv.zip -d pv
+            PV="pv/pluginval.app/Contents/MacOS/pluginval"
+          fi
+          "$PV" --strictness-level 10 --validate-in-process --timeout-ms 900000 "$PLUGIN" 2>&1 | tee pluginval.log
+          grep -q "SUCCESS" pluginval.log
+
+      - name: Package
+        shell: bash
+        run: |
+          mkdir -p dist
+          cd build/UnityFlow_artefacts/Release/VST3
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a -tzip "../../../../dist/${{ matrix.zip }}" UnityFlow.vst3
+          else
+            ditto -c -k --keepParent UnityFlow.vst3 "../../../../dist/${{ matrix.zip }}"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.zip }}
+          path: dist/${{ matrix.zip }}
+
+      - name: Report failure as an issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          {
+            echo "Build failed on **${{ matrix.name }}** — commit \`${GITHUB_SHA::7}\`, run [${{ github.run_id }}](${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }})."
+            echo
+            echo "### Errors"
+            echo '```'
+            (cat configure.log build.log 2>/dev/null | grep -iE "error|fatal" | cut -c1-400 | head -n 60) || true
+            echo '```'
+            echo "### pluginval"
+            echo '```'
+            (tail -n 60 pluginval.log 2>/dev/null | cut -c1-400) || true
+            echo '```'
+          } > report.md
+          gh issue create --repo "${{ github.repository }}" --title "Build failed: ${{ matrix.name }} (run ${{ github.run_number }})" --body-file report.md
+
+  release:
+    name: Publish release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "v2.0.${{ github.run_number }}" dist/*.zip \
+            --repo "${{ github.repository }}" \
+            --title "UnityFlow v2.0.${{ github.run_number }}" \
+            --notes "UnityFlow 2 by Peace Audio Labs — Unity leveling (same level in, same level out). VST3 for Windows (x64) and macOS (Universal). Validated with pluginval (strictness 10). See README for installation."
