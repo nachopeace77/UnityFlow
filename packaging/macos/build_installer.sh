@@ -40,9 +40,13 @@ if [ -f "$ARTWORK/mac_background.png" ]; then
 else
     sed -i '' '/<background/d' "$WORK/distribution.xml"
 fi
-# Plugin screenshot shown on the welcome page
+# Plugin screenshot shown on the welcome page. productbuild only keeps the resources
+# named in distribution.xml, so the picture is embedded in the page itself.
 if [ -f "$ARTWORK/mac_plugin.png" ]; then
-    cp "$ARTWORK/mac_plugin.png" "$WORK/resources/mac_plugin.png"
+    UF_SHOT="$ARTWORK/mac_plugin.png" perl -MMIME::Base64 -0pi -e \
+        'BEGIN { open my $f, "<", $ENV{UF_SHOT} or die; binmode $f; local $/; $b64 = encode_base64(<$f>, "") }
+         s#src="mac_plugin.png"#src="data:image/png;base64,$b64"#' "$WORK/resources/welcome.html"
+    grep -q 'data:image/png;base64,' "$WORK/resources/welcome.html"
 else
     sed -i '' '/class="shot"/d' "$WORK/resources/welcome.html"
 fi
