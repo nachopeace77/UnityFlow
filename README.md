@@ -1,6 +1,6 @@
 # UnityFlow 2
 
-**Professional auto gain staging** — VST3 para Windows (x64) y macOS (Universal: Apple Silicon + Intel).
+**Professional auto gain staging** — VST3 para Windows (x64) y VST3 + AU para macOS (Universal: Apple Silicon + Intel).
 Peace Audio Labs · Designed by Nacho Peace.
 
 UnityFlow empareja cada pista **por dentro** sin cambiar su volumen general: **la pista sale con el mismo volumen promedio con el que entró**, pero sin partes que suben y bajan. Está pensado para preparar y nivelar sesiones antes de mezclar: tu sesión sigue sumando lo mismo (por ejemplo −10 a −12 dB RMS), solo que más pareja.
@@ -31,27 +31,30 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 
 **Latencia:** 250 ms (el plugin decide la ganancia con antelación para que la nivelación sea más natural). Tu DAW la compensa automáticamente.
 
-## Descargar
+## Descargar e instalar
 
-En **Releases** (columna derecha del repo) descarga el `.zip` de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS antes de publicarse.
+En **Releases** (columna derecha del repo) descarga el instalador de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS, y **auval** para el AU de Mac, antes de publicarse.
 
-## Instalación
+### Windows — `UnityFlow-2.0.0-Windows-Installer.exe`
+Ábrelo y sigue el asistente. Copia `UnityFlow.vst3` en `C:\Program Files\Common Files\VST3\` y añade un desinstalador en *Configuración → Aplicaciones*. Si Windows muestra «Windows protegió su PC» (el instalador no tiene firma de pago), pulsa **Más información → Ejecutar de todas formas**.
 
-### Windows
-1. Descomprime `UnityFlow-Windows-VST3.zip`.
-2. Copia la carpeta `UnityFlow.vst3` en `C:\Program Files\Common Files\VST3\`.
+### macOS — `UnityFlow-2.0.0-macOS-Installer.pkg`
+Ábrelo y sigue el asistente (Apple Silicon e Intel). Instala:
+- **VST3** → `/Library/Audio/Plug-Ins/VST3/`
+- **Audio Unit (AU)** → `/Library/Audio/Plug-Ins/Components/` (Logic Pro, GarageBand)
 
-### macOS
-1. Descomprime `UnityFlow-macOS-VST3.zip`.
-2. Copia `UnityFlow.vst3` en `/Library/Audio/Plug-Ins/VST3/`.
-3. Quita la cuarentena una vez desde la Terminal:
-   ```
-   xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/UnityFlow.vst3
-   ```
+Sin comandos de Terminal. Como el instalador no está firmado con un certificado de Apple, la primera vez macOS puede bloquearlo: clic derecho sobre el `.pkg` → **Abrir** → **Abrir** (o *Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente*).
+
+### Instalación manual (zip)
+También están los `.zip` con el plugin suelto: en Windows copia `UnityFlow.vst3` a la carpeta VST3; en Mac copia `UnityFlow.vst3` y `UnityFlow.component` a sus carpetas y quita la cuarentena:
+```
+xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/UnityFlow.vst3 /Library/Audio/Plug-Ins/Components/UnityFlow.component
+```
 
 ### En el DAW
 - **Fender Studio Pro / Studio One:** Opciones → Ubicaciones → Plug-ins VST → *Volver a escanear*.
 - **FL Studio:** Options → Manage plugins → *Find more plugins*.
+- **Logic Pro:** Audio Units → Peace Audio Labs → UnityFlow.
 
 UnityFlow aparece bajo el fabricante **Peace Audio Labs**.
 
@@ -67,7 +70,7 @@ cmake -S . -B build
 cmake --build build --config Release
 ```
 
-JUCE 8.0.15 y las fuentes (Barlow y Allura, licencia SIL OFL) se descargan automáticamente.
+JUCE 8.0.15 y las fuentes (Barlow y Allura, licencia SIL OFL) se descargan automáticamente. El instalador se genera en `build/installer/` (en Windows se descarga Inno Setup solo).
 
 Pruebas del motor de audio (sin JUCE):
 ```
