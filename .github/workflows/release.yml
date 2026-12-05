@@ -36,9 +36,40 @@ jobs:
           } > report.md
           gh issue create --repo "${{ github.repository }}" --title "Engine tests failed (run ${{ github.run_number }})" --body-file report.md
 
+  artwork:
+    name: Installer artwork (renders the real interface)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libjack-jackd2-dev ladspa-sdk libcurl4-openssl-dev \
+            libfreetype-dev libfontconfig1-dev libx11-dev libxcomposite-dev libxcursor-dev libxext-dev \
+            libxinerama-dev libxrandr-dev libxrender-dev libglu1-mesa-dev mesa-common-dev xvfb python3-pil
+
+      - name: Render the interface
+        run: |
+          cmake -S . -B build-snap -DCMAKE_BUILD_TYPE=Release -DUF_BUILD_SNAPSHOT=ON -DUF_BUILD_INSTALLER=OFF
+          cmake --build build-snap --target UnityFlowSnapshot --parallel 4
+          xvfb-run -a build-snap/UnityFlowSnapshot_artefacts/Release/UnityFlowSnapshot "$PWD/ui.png"
+
+      - name: Generate installer artwork
+        run: |
+          python3 packaging/artwork/make_art.py Resources/fonts ui.png artwork-out
+          ls -la artwork-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-artwork
+          path: artwork-out/*
+
   build:
-    name: Build + pluginval (${{ matrix.name }})
-    needs: engine-tests
+    name: Build + validate + installer (${{ matrix.name }})
+    needs: [ engine-tests, artwork ]
+    # the installers still build (without artwork) if the artwork job failed
+    if: always() && needs.engine-tests.result == 'success'
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -51,10 +82,17 @@ jobs:
           - name: macOS
             os: macos-latest
             cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
-            zip: UnityFlow-macOS-VST3.zip
+            zip: UnityFlow-macOS-VST3-AU.zip
 
     steps:
       - uses: actions/checkout@v4
+
+      - name: Installer artwork
+        continue-on-error: true
+        uses: actions/download-artifact@v4
+        with:
+          name: installer-artwork
+          path: packaging/artwork
 
       - name: Configure
         shell: bash
@@ -64,9 +102,34 @@ jobs:
         shell: bash
         run: cmake --build build --config Release --parallel 4 2>&1 | tee build.log
 
+      - name: Check universal binaries (Apple Silicon + Intel)
+        if: runner.os == 'macOS'
+        run: |
+          for BIN in build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3/Contents/MacOS/UnityFlow \
+                     build/UnityFlow_artefacts/Release/AU/UnityFlow.component/Contents/MacOS/UnityFlow; do
+            lipo -info "$BIN"
+            lipo "$BIN" -verify_arch arm64 x86_64
+          done
+
       - name: Ad-hoc code sign (macOS)
         if: runner.os == 'macOS'
-        run: codesign --force --deep --sign - build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3
+        run: |
+          for B in build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3 build/UnityFlow_artefacts/Release/AU/UnityFlow.component; do
+            codesign --force --deep --sign - "$B"
+            codesign --verify --verbose "$B"
+          done
+
+      - name: Validate Audio Unit (auval)
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R build/UnityFlow_artefacts/Release/AU/UnityFlow.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar 2>/dev/null || true
+          sleep 2
+          auval -a | grep -i "Unfw" || true
+          auval -strict -v aufx Unfw Pcau 2>&1 | tee pluginval-au.log
+          grep -q "AU VALIDATION SUCCEEDED" pluginval-au.log
 
       - name: Validate with pluginval (load/unload, editor open/close, state, processing)
         shell: bash
@@ -84,21 +147,26 @@ jobs:
           "$PV" --strictness-level 10 --validate-in-process --timeout-ms 900000 "$PLUGIN" 2>&1 | tee pluginval.log
           grep -q "SUCCESS" pluginval.log
 
-      - name: Package
+      - name: Package (installer + plain zip)
         shell: bash
         run: |
           mkdir -p dist
-          cd build/UnityFlow_artefacts/Release/VST3
+          ls -la build/installer
           if [ "$RUNNER_OS" = "Windows" ]; then
-            7z a -tzip "../../../../dist/${{ matrix.zip }}" UnityFlow.vst3
+            cp build/installer/UnityFlow-*-Windows-Installer.exe dist/
+            (cd build/UnityFlow_artefacts/Release/VST3 && 7z a -tzip "../../../../dist/${{ matrix.zip }}" UnityFlow.vst3)
           else
-            ditto -c -k --keepParent UnityFlow.vst3 "../../../../dist/${{ matrix.zip }}"
+            cp build/installer/UnityFlow-*-macOS-Installer.pkg dist/
+            mkdir -p stage
+            cp -R build/UnityFlow_artefacts/Release/VST3/UnityFlow.vst3 build/UnityFlow_artefacts/Release/AU/UnityFlow.component stage/
+            (cd stage && ditto -c -k --sequesterRsrc . "../dist/${{ matrix.zip }}")
           fi
+          ls -la dist
 
       - uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.zip }}
-          path: dist/${{ matrix.zip }}
+          name: UnityFlow-${{ matrix.name }}
+          path: dist/*
 
       - name: Report failure as an issue
         if: failure()
@@ -115,7 +183,7 @@ jobs:
             echo '```'
             echo "### pluginval"
             echo '```'
-            (tail -n 60 pluginval.log 2>/dev/null | cut -c1-400) || true
+            (tail -n 60 pluginval.log pluginval-au.log 2>/dev/null | cut -c1-400) || true
             echo '```'
           } > report.md
           gh issue create --repo "${{ github.repository }}" --title "Build failed: ${{ matrix.name }} (run ${{ github.run_number }})" --body-file report.md
@@ -123,10 +191,12 @@ jobs:
   release:
     name: Publish release
     needs: build
+    if: always() && needs.build.result == 'success'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
+          pattern: UnityFlow-*
           path: dist
           merge-multiple: true
 
@@ -134,7 +204,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "v2.0.${{ github.run_number }}" dist/*.zip \
+          gh release create "v2.0.${{ github.run_number }}" dist/* \
             --repo "${{ github.repository }}" \
             --title "UnityFlow v2.0.${{ github.run_number }}" \
-            --notes "UnityFlow 2 by Peace Audio Labs — Unity leveling (same level in, same level out). VST3 for Windows (x64) and macOS (Universal). Validated with pluginval (strictness 10). See README for installation."
+            --notes "UnityFlow 2 by Peace Audio Labs — Unity leveling (same level in, same level out). Installers: Windows (VST3) and macOS (VST3 + AU, Universal). Validated with pluginval (strictness 10) and auval. See README for installation."
