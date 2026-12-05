@@ -62,7 +62,8 @@ juce_add_plugin(UnityFlow
     BUNDLE_ID                   "com.peaceaudiolabs.unityflow"
     PLUGIN_MANUFACTURER_CODE    Pcau
     PLUGIN_CODE                 Unfw
-    FORMATS                     VST3
+    FORMATS                     VST3 AU                       # AU is only built on macOS
+    AU_MAIN_TYPE                kAudioUnitType_Effect
     PRODUCT_NAME                "UnityFlow"
     IS_SYNTH                    FALSE
     NEEDS_MIDI_INPUT            FALSE
@@ -96,9 +97,83 @@ target_link_libraries(UnityFlow
         juce::juce_recommended_warning_flags
 )
 
+# ---------------------------------------------------------------- Installers
+# macOS:   build/installer/UnityFlow-<version>-macOS-Installer.pkg  (VST3 + AU, removes the quarantine flag)
+# Windows: build/installer/UnityFlow-<version>-Windows-Installer.exe (VST3 + uninstaller, Inno Setup)
+option(UF_BUILD_INSTALLER "Build the installer for the current platform" ON)
+set(UF_INSTALLER_DIR "${CMAKE_CURRENT_BINARY_DIR}/installer")
+
+if(UF_BUILD_INSTALLER AND APPLE AND TARGET UnityFlow_AU AND TARGET UnityFlow_VST3)
+    add_custom_target(UnityFlowInstaller ALL
+        COMMAND /bin/bash "${CMAKE_CURRENT_SOURCE_DIR}/packaging/macos/build_installer.sh"
+                "${CMAKE_CURRENT_BINARY_DIR}/UnityFlow_artefacts/$<CONFIG>"
+                "${PROJECT_VERSION}"
+                "${UF_INSTALLER_DIR}"
+        COMMENT "Building the macOS installer"
+        VERBATIM)
+    add_dependencies(UnityFlowInstaller UnityFlow_VST3 UnityFlow_AU)
+endif()
+
+if(UF_BUILD_INSTALLER AND WIN32 AND TARGET UnityFlow_VST3)
+    # Pinned Inno Setup 7 compiler from NuGet (portable, the dark wizard style needs 6.6 or later)
+    if(NOT UF_ISCC)
+        set(_inno_pkg "${CMAKE_CURRENT_BINARY_DIR}/innosetup.nupkg")
+        set(_inno_dir "${CMAKE_CURRENT_BINARY_DIR}/innosetup")
+        if(NOT EXISTS "${_inno_dir}")
+            message(STATUS "Downloading the Inno Setup compiler")
+            file(DOWNLOAD "https://www.nuget.org/api/v2/package/Tools.InnoSetup/7.1.0" "${_inno_pkg}"
+                 TLS_VERIFY ON STATUS _inno_status)
+            list(GET _inno_status 0 _inno_code)
+            if(_inno_code EQUAL 0)
+                file(ARCHIVE_EXTRACT INPUT "${_inno_pkg}" DESTINATION "${_inno_dir}")
+            endif()
+        endif()
+        file(GLOB_RECURSE _iscc_found "${_inno_dir}/ISCC.exe")
+        if(_iscc_found)
+            list(GET _iscc_found 0 _iscc_first)
+            set(UF_ISCC "${_iscc_first}" CACHE FILEPATH "Inno Setup compiler" FORCE)
+        endif()
+    endif()
+    if(UF_ISCC)
+        message(STATUS "Windows installer will be built with ${UF_ISCC}")
+        add_custom_target(UnityFlowInstaller ALL
+            COMMAND "${UF_ISCC}" /Q
+                    "/DAppVersion=${PROJECT_VERSION}"
+                    "/DSrcDir=${CMAKE_CURRENT_BINARY_DIR}/UnityFlow_artefacts/$<CONFIG>/VST3"
+                    "/O${UF_INSTALLER_DIR}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/packaging/windows/UnityFlow.iss"
+            COMMENT "Building the Windows installer"
+            VERBATIM)
+        add_dependencies(UnityFlowInstaller UnityFlow_VST3)
+    else()
+        message(WARNING "Inno Setup not found: the Windows installer will not be built")
+    endif()
+endif()
+
 # ---------------------------------------------------------------- Engine tests (no JUCE)
 option(UF_BUILD_TESTS "Build the offline engine tests" OFF)
 if(UF_BUILD_TESTS)
     add_executable(UnityFlowEngineTests Tests/EngineTests.cpp)
     target_include_directories(UnityFlowEngineTests PRIVATE Source)
+endif()
+
+# ---------------------------------------------------------------- Interface snapshot (installer artwork)
+option(UF_BUILD_SNAPSHOT "Build the tool that renders the interface to a PNG" OFF)
+if(UF_BUILD_SNAPSHOT)
+    juce_add_console_app(UnityFlowSnapshot PRODUCT_NAME "UnityFlowSnapshot")
+    target_sources(UnityFlowSnapshot PRIVATE
+        Tests/Snapshot.cpp
+        Source/PluginProcessor.cpp
+        Source/PluginEditor.cpp)
+    target_include_directories(UnityFlowSnapshot PRIVATE Source)
+    target_compile_definitions(UnityFlowSnapshot PRIVATE
+        JUCE_WEB_BROWSER=0
+        JUCE_USE_CURL=0
+        JUCE_MODAL_LOOPS_PERMITTED=1
+        JucePlugin_VersionString="${PROJECT_VERSION}")
+    target_link_libraries(UnityFlowSnapshot PRIVATE
+        UnityFlowAssets
+        juce::juce_audio_processors
+        juce::juce_gui_basics
+        juce::juce_recommended_config_flags)
 endif()

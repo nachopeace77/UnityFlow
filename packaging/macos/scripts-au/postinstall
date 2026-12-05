@@ -1,0 +1,11 @@
+#!/bin/sh
+# UnityFlow - Peace Audio Labs
+# Runs as root after the Audio Unit is copied: removes the macOS quarantine flag and
+# refreshes the system Audio Unit cache so Logic / GarageBand see the plug-in right away.
+PLUGIN="/Library/Audio/Plug-Ins/Components/UnityFlow.component"
+if [ -d "$PLUGIN" ]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$PLUGIN" 2>/dev/null
+    /bin/chmod -R a+rX "$PLUGIN" 2>/dev/null
+fi
+/usr/bin/killall -9 AudioComponentRegistrar 2>/dev/null
+exit 0

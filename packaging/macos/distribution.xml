@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- UnityFlow - Peace Audio Labs - macOS installer definition (productbuild) -->
+<installer-gui-script minSpecVersion="2">
+    <title>UnityFlow</title>
+    <organization>com.peaceaudiolabs</organization>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <background file="background.png" alignment="bottomleft" scaling="proportional"/>
+    <background-darkAqua file="background.png" alignment="bottomleft" scaling="proportional"/>
+    <options customize="allow" require-scripts="false" rootVolumeOnly="true" hostArchitectures="arm64,x86_64"/>
+    <domains enable_localSystem="true"/>
+
+    <choices-outline>
+        <line choice="vst3"/>
+        <line choice="au"/>
+    </choices-outline>
+
+    <choice id="vst3" title="UnityFlow VST3"
+            description="VST3 plug-in for Fender Studio Pro, Studio One, FL Studio, Cubase, Ableton Live, Reaper... Installed in /Library/Audio/Plug-Ins/VST3">
+        <pkg-ref id="com.peaceaudiolabs.unityflow.vst3"/>
+    </choice>
+    <choice id="au" title="UnityFlow Audio Unit (AU)"
+            description="Audio Unit plug-in for Logic Pro, GarageBand, MainStage... Installed in /Library/Audio/Plug-Ins/Components">
+        <pkg-ref id="com.peaceaudiolabs.unityflow.au"/>
+    </choice>
+
+    <pkg-ref id="com.peaceaudiolabs.unityflow.vst3">UnityFlow-VST3.pkg</pkg-ref>
+    <pkg-ref id="com.peaceaudiolabs.unityflow.au">UnityFlow-AU.pkg</pkg-ref>
+</installer-gui-script>

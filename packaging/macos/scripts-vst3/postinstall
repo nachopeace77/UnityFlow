@@ -1,0 +1,10 @@
+#!/bin/sh
+# UnityFlow - Peace Audio Labs
+# Runs as root after the VST3 is copied: removes the macOS quarantine flag so the
+# DAW can load the plug-in without warnings (same as the manual xattr command).
+PLUGIN="/Library/Audio/Plug-Ins/VST3/UnityFlow.vst3"
+if [ -d "$PLUGIN" ]; then
+    /usr/bin/xattr -dr com.apple.quarantine "$PLUGIN" 2>/dev/null
+    /bin/chmod -R a+rX "$PLUGIN" 2>/dev/null
+fi
+exit 0
