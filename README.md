@@ -1,31 +1,39 @@
-# UnityFlow
+# UnityFlow 2
 
-**Gain staging automático** en formato VST3 para Windows (x64) y macOS (Universal: Apple Silicon + Intel).
+**Professional auto gain staging** — VST3 para Windows (x64) y macOS (Universal: Apple Silicon + Intel).
+Peace Audio Labs · Designed by Nacho Peace.
 
-UnityFlow mide el nivel de la pista y ajusta la ganancia de forma suave y transparente, para que cada pista llegue a un nivel de trabajo constante (por defecto −18 dBFS RMS ≈ 0 VU) antes de tus compresores, EQs, saturadores y plugins con emulación analógica.
+UnityFlow empareja cada pista **por dentro** sin cambiar su volumen general: **la pista sale con el mismo volumen promedio con el que entró**, pero sin partes que suben y bajan. Está pensado para preparar y nivelar sesiones antes de mezclar: tu sesión sigue sumando lo mismo (por ejemplo −10 a −12 dB RMS), solo que más pareja.
 
-Está pensado para funcionar en **Fender Studio Pro / Studio One** y **FL Studio**, y debería funcionar en cualquier DAW compatible con VST3.
+Está pensado para **Fender Studio Pro / Studio One** y **FL Studio**, y funciona en cualquier DAW compatible con VST3.
+
+## Cómo funciona
+
+1. Insertas UnityFlow como **primer plugin** de la pista.
+2. Le das play: **analiza solo** el nivel de la pista (LEARNING xx%) y se fija (UNITY · LOCKED).
+3. A partir de ahí sube las partes bajas y baja las partes altas con movimientos suaves, y mantiene el promedio igual al original (el indicador **Δ vs input** marca ~0.0 dB).
+
+Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia y suena igual. Para repetir el análisis, pulsa **RE-ANALYZE**.
 
 ## Controles
 
 | Control | Qué hace |
 |---|---|
-| **Target Level** | Nivel al que quieres que llegue la pista (−30 a −6 dB). −18 es el punto de referencia clásico para plugins analógicos. |
-| **Response** | Slow / Medium / Fast: rapidez con la que UnityFlow sigue los cambios de nivel. Slow es lo más transparente. |
-| **Detection** | **RMS**: nivel eléctrico, ideal para gain staging. **LUFS**: sonoridad percibida (ITU-R BS.1770, ponderación K). |
-| **Range** | Corrección máxima, hacia arriba o hacia abajo (0–24 dB). |
-| **Gate** | Por debajo de este nivel la ganancia se congela, así los silencios y el ruido de fondo no se suben. |
-| **Output** | Ajuste final de salida (±12 dB). |
-| **Freeze** | Fija la ganancia actual: deja que UnityFlow "aprenda" el nivel y luego congélalo como un trim estático. |
-| **Bypass** | Bypass sin clics (con crossfade), integrado con el bypass del DAW. |
+| **PRESET** | Elige el tipo de sonido. Ajusta la velocidad y el rango de la nivelación. Grupos: *Vocals* (Rap Vocal, Sung Vocal, Backing Vocals), *Drums & Percussion* (Kick, Snare, Hi-Hat, Percussion) e *Instruments* (Bass / 808, Pads, Rhythm Guitar, Lead Guitar, Plucks). |
+| **TARGET** | **AUTO (Unity)**, por defecto: el objetivo es el propio volumen promedio de la pista. Si giras la perilla pasa a **MANUAL** (nivela hacia un nivel fijo en dBFS RMS); doble clic vuelve a AUTO. |
+| **THRESHOLD** | **AUTO**, por defecto: detecta el ruido de fondo y se coloca por encima. Por debajo de este nivel (silencios, respiraciones, ruido) el plugin no se mueve y no cuenta ese audio. Girar = manual, doble clic = AUTO. |
+| **ANALYZE** | Aprende el nivel de referencia de la pista (se detiene solo). |
+| **⏻ (Bypass)** | Bypass sin clics. |
 
-Doble clic en una perilla para devolverla a su valor por defecto. La ventana se puede redimensionar desde la esquina.
+**Automático e interno (sin botones):** velocidad de respuesta adaptativa y **Peak Guard** (las subidas nunca llevan picos por encima de −1 dBFS, con un limitador de seguridad a −0.3 dBFS).
 
-**Uso recomendado:** colócalo como **primer plugin** del canal.
+**Medición:** RMS de 300 ms con calibración **AES17**, igual que Peace Monitor. Medidores estilo bx_meter: pico + RMS por canal, con retención de pico.
+
+**Latencia:** 250 ms (el plugin decide la ganancia con antelación para que la nivelación sea más natural). Tu DAW la compensa automáticamente.
 
 ## Descargar
 
-Ve a **Releases** (columna derecha del repo) y descarga el `.zip` de tu sistema. Cada vez que se sube un cambio a `main`, GitHub Actions compila y publica una versión nueva automáticamente.
+En **Releases** (columna derecha del repo) descarga el `.zip` de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS antes de publicarse.
 
 ## Instalación
 
@@ -35,27 +43,37 @@ Ve a **Releases** (columna derecha del repo) y descarga el `.zip` de tu sistema.
 
 ### macOS
 1. Descomprime `UnityFlow-macOS-VST3.zip`.
-2. Copia `UnityFlow.vst3` en `/Library/Audio/Plug-Ins/VST3/` (o en `~/Library/Audio/Plug-Ins/VST3/`).
-3. El plugin no está firmado por Apple, así que hay que quitarle la cuarentena una vez desde la Terminal:
+2. Copia `UnityFlow.vst3` en `/Library/Audio/Plug-Ins/VST3/`.
+3. Quita la cuarentena una vez desde la Terminal:
    ```
    xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/UnityFlow.vst3
    ```
 
 ### En el DAW
-- **Fender Studio Pro / Studio One:** Opciones → Ubicaciones → Plug-ins VST → *Volver a escanear* (o reinicia el programa).
-- **FL Studio:** Options → Manage plugins → *Find more plugins*. UnityFlow aparece en *Effects*.
+- **Fender Studio Pro / Studio One:** Opciones → Ubicaciones → Plug-ins VST → *Volver a escanear*.
+- **FL Studio:** Options → Manage plugins → *Find more plugins*.
 
-## Compilar tú mismo
+UnityFlow aparece bajo el fabricante **Peace Audio Labs**.
 
-Requisitos: CMake 3.22+, un compilador C++17 (Visual Studio 2022 o Xcode) y Git.
+### Prueba recomendada antes de usarlo en un proyecto
+Carga el plugin, abre y cierra su ventana, cierra el DAW y comprueba en el Administrador de tareas (Windows) o Monitor de actividad (Mac) que el proceso del DAW desaparece por completo.
+
+## Compilar
+
+Requisitos: CMake 3.22+, compilador C++17 (Visual Studio 2022 o Xcode) y Git.
 
 ```
 cmake -S . -B build
 cmake --build build --config Release
 ```
 
-JUCE (8.0.15) se descarga automáticamente. El plugin queda en `build/UnityFlow_artefacts/Release/VST3/`.
+JUCE 8.0.15 y las fuentes (Barlow y Allura, licencia SIL OFL) se descargan automáticamente.
+
+Pruebas del motor de audio (sin JUCE):
+```
+g++ -O2 -std=c++17 -ISource Tests/EngineTests.cpp -o engine-tests && ./engine-tests
+```
 
 ## Licencia
 
-Construido con [JUCE](https://juce.com). JUCE tiene licencia dual: AGPLv3 o comercial. Antes de distribuir o vender el plugin, revisa la licencia que te corresponde.
+Construido con [JUCE](https://juce.com) (AGPLv3 / comercial). Fuentes: Barlow y Allura (SIL Open Font License).

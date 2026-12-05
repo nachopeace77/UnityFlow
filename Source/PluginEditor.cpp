@@ -1,219 +1,450 @@
 #include "PluginEditor.h"
 
+using namespace juce;
+
 namespace
 {
-    // Layout (in base 820 x 500 coordinates)
-    const juce::Rectangle<int> rHeader   { 0,   0,  820, 56 };
-    const juce::Rectangle<int> rInMeter  { 16,  64,  60, 424 };
-    const juce::Rectangle<int> rOutMeter { 744, 64,  60, 424 };
-    const juce::Rectangle<int> rHistory  { 84,  64, 652, 158 };
-    const juce::Rectangle<int> rGainCard { 84,  230, 206, 166 };
-    const juce::Rectangle<int> rTgtCard  { 298, 230, 224, 166 };
-    const juce::Rectangle<int> rCtlCard  { 530, 230, 206, 166 };
-    const juce::Rectangle<int> rKnobCard { 84,  404, 438, 84 };
-    const juce::Rectangle<int> rBtnCard  { 530, 404, 206, 84 };
+    // Card rectangles of the design (820 x 528)
+    const Rectangle<float> rGain   { 84.f, 230.f, 206.f, 166.f };
+    const Rectangle<float> rTarget { 298.f, 230.f, 224.f, 258.f };
+    const Rectangle<float> rOutput { 530.f, 230.f, 206.f, 166.f };
+    const Rectangle<float> rThresh { 84.f, 404.f, 206.f, 84.f };
+    const Rectangle<float> rAnalyze{ 530.f, 404.f, 206.f, 84.f };
+    const Rectangle<int>   rHeader { 0, 0, 820, 57 };
+
+    float linToDb (float v) { return v > 1.0e-7f ? 20.0f * std::log10 (v) : -150.0f; }
 }
 
-UnityFlowAudioProcessorEditor::UnityFlowAudioProcessorEditor (UnityFlowAudioProcessor& p)
+UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
     : AudioProcessorEditor (&p),
       proc (p),
-      targetKnob (p.apvts, ParamIDs::target, "TARGET LEVEL", true, false),
-      rangeKnob  (p.apvts, ParamIDs::range,  "RANGE"),
-      gateKnob   (p.apvts, ParamIDs::gate,   "GATE"),
-      outputKnob (p.apvts, ParamIDs::output, "OUTPUT", false, true),
-      speedSeg   (p.apvts, ParamIDs::speed,  "RESPONSE"),
-      modeSeg    (p.apvts, ParamIDs::mode,   "DETECTION")
+      targetKnob (*p.apvts.getParameter (ParamIDs::target), *p.apvts.getParameter (ParamIDs::targetAuto), -42.0f, -6.0f),
+      thresholdKnob (*p.apvts.getParameter (ParamIDs::threshold), *p.apvts.getParameter (ParamIDs::thrAuto), -80.0f, -20.0f)
 {
     setOpaque (true);
     panel.setLookAndFeel (&lnf);
-    panel.onPaint = [this] (juce::Graphics& g) { paintPanel (g); };
+    panel.onPaint = [this] (Graphics& g) { paintPanel (g); };
+    panel.onPaintOver = [this] (Graphics& g) { paintPanelOver (g); };
+    setLookAndFeel (&lnf);
     addAndMakeVisible (panel);
 
-    for (auto* c : std::initializer_list<juce::Component*> { &inMeter, &outMeter, &history, &gainDisplay,
-                                                            &targetKnob, &rangeKnob, &gateKnob, &outputKnob,
-                                                            &speedSeg, &modeSeg, &freezeButton, &bypassButton })
+    for (auto* c : std::initializer_list<Component*> { &presetButton, &bypassButton, &history, &meterIn, &meterOut,
+                                                       &targetKnob, &thresholdKnob, &targetPill, &thresholdPill,
+                                                       &analyzeButton, &gainTitleHit })
         panel.addAndMakeVisible (c);
 
-    freezeButton.setClickingTogglesState (true);
-    bypassButton.setClickingTogglesState (true);
-    freezeButton.getProperties().set ("accent", (juce::int64) UF::accentB.getARGB());
-    bypassButton.getProperties().set ("accent", (juce::int64) UF::red.getARGB());
-    freezeButton.setTooltip ("Hold the current gain (learn, then lock)");
+    presetButton.setBounds (306, 13, 150, 30);
+    bypassButton.setBounds (464, 13, 30, 30);
+    history.setBounds (84, 64, 652, 158);
+    meterIn.setBounds (16, 64, 60, 424);
+    meterOut.setBounds (744, 64, 60, 424);
+    targetKnob.setBounds (330, 272, 160, 160);
+    targetPill.setBounds (382, 454, 56, 22);
+    thresholdKnob.setBounds (102, 420, 52, 52);
+    thresholdPill.setBounds (234, 434, 46, 20);
+    analyzeButton.setBounds (542, 422, 110, 48);
+    gainTitleHit.setBounds (96, 240, 182, 22);
 
-    freezeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::freeze, freezeButton);
-    bypassAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::bypass, bypassButton);
+    gainTitleHit.setAlpha (0.0f);
+    gainTitleHit.setMouseCursor (MouseCursor::PointingHandCursor);
+    gainTitleHit.setTooltip ("Click to show applied gain, input or output level");
+    gainTitleHit.onClick = [this] { dispMode = (dispMode + 1) % 3; panel.repaint (rGain.toNearestInt()); };
 
-    layoutPanel();
+    presetButton.onClick = [this] { showPresetMenu(); };
+    presetButton.setTooltip ("Presets");
+
+    targetPill.setClickingTogglesState (true);
+    thresholdPill.setClickingTogglesState (true);
+    targetPill.setTooltip ("AUTO: the track keeps its own average level (Unity)");
+    thresholdPill.setTooltip ("AUTO: threshold follows the noise floor. Drag the knob for manual, double-click for AUTO");
+    targetKnob.setTooltip ("Drag for a manual target, double-click for AUTO");
+    thresholdKnob.setTooltip ("Drag for a manual threshold, double-click for AUTO");
+
+    bypassAtt     = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::bypass, bypassButton);
+    targetAutoAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::targetAuto, targetPill);
+    thrAutoAtt    = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::thrAuto, thresholdPill);
+
+    auto& r = proc.readings();
+    targetKnob.autoValue = [&r] { return r.hasReference.load() ? r.referenceDb.load() : -42.0f; };
+    thresholdKnob.autoValue = [&r] { return r.thresholdDb.load(); };
+
+    analyzeButton.onClick = [this]
+    {
+        if (proc.readings().analyzing.load()) proc.cancelAnalyze();
+        else                                  proc.requestAnalyze();
+    };
 
     setResizable (true, true);
-    setResizeLimits (baseWidth * 3 / 4, baseHeight * 3 / 4, baseWidth * 2, baseHeight * 2);
+    setResizeLimits (theme::baseWidth * 3 / 4, theme::baseHeight * 3 / 4, theme::baseWidth * 2, theme::baseHeight * 2);
     if (auto* c = getConstrainer())
-        c->setFixedAspectRatio ((double) baseWidth / (double) baseHeight);
+        c->setFixedAspectRatio ((double) theme::baseWidth / (double) theme::baseHeight);
+    setSize (theme::baseWidth, theme::baseHeight);
 
-    setSize (baseWidth, baseHeight);
+    timerCallback();
     startTimerHz (30);
 }
 
-UnityFlowAudioProcessorEditor::~UnityFlowAudioProcessorEditor()
+UnityFlowEditor::~UnityFlowEditor()
 {
     stopTimer();
+    PopupMenu::dismissAllActiveMenus();
+    bypassAtt.reset();
+    targetAutoAtt.reset();
+    thrAutoAtt.reset();
     panel.setLookAndFeel (nullptr);
+    setLookAndFeel (nullptr);
 }
 
-void UnityFlowAudioProcessorEditor::paint (juce::Graphics& g)
+void UnityFlowEditor::paint (Graphics& g)
 {
-    g.fillAll (UF::bgBottom);
+    g.fillAll (theme::bgBottom);
 }
 
-void UnityFlowAudioProcessorEditor::resized()
+void UnityFlowEditor::resized()
 {
-    const float scale = juce::jmin ((float) getWidth() / (float) baseWidth,
-                                    (float) getHeight() / (float) baseHeight);
-    panel.setBounds (0, 0, baseWidth, baseHeight);
-    panel.setTransform (juce::AffineTransform::scale (scale));
+    const float scale = jmin ((float) getWidth() / (float) theme::baseWidth, (float) getHeight() / (float) theme::baseHeight);
+    panel.setBounds (0, 0, theme::baseWidth, theme::baseHeight);
+    panel.setTransform (AffineTransform::scale (scale));
 }
 
-void UnityFlowAudioProcessorEditor::layoutPanel()
+int UnityFlowEditor::currentPreset() const
 {
-    inMeter.setBounds (rInMeter);
-    outMeter.setBounds (rOutMeter);
-    history.setBounds (rHistory);
-
-    gainDisplay.setBounds (rGainCard.reduced (12, 14));
-    targetKnob.setBounds (rTgtCard.reduced (8, 10));
-
-    auto ctl = rCtlCard.reduced (12, 12);
-    speedSeg.setBounds (ctl.removeFromTop (64));
-    ctl.removeFromTop (12);
-    modeSeg.setBounds (ctl.removeFromTop (64));
-
-    auto knobs = rKnobCard.reduced (10, 12);
-    const int kw = knobs.getWidth() / 3;
-    rangeKnob.setBounds  (knobs.removeFromLeft (kw).reduced (4, 0));
-    gateKnob.setBounds   (knobs.removeFromLeft (kw).reduced (4, 0));
-    outputKnob.setBounds (knobs.reduced (4, 0));
-
-    auto btns = rBtnCard.reduced (12, 0).withSizeKeepingCentre (rBtnCard.getWidth() - 24, 38);
-    freezeButton.setBounds (btns.removeFromLeft (btns.getWidth() / 2).reduced (3, 0));
-    bypassButton.setBounds (btns.reduced (3, 0));
+    return jlimit (0, kNumPresets - 1, (int) std::lround (proc.apvts.getRawParameterValue (ParamIDs::preset)->load()));
 }
 
-void UnityFlowAudioProcessorEditor::paintPanel (juce::Graphics& g)
+void UnityFlowEditor::showPresetMenu()
 {
-    using namespace juce;
-
-    const auto b = Rectangle<float> (0.0f, 0.0f, (float) baseWidth, (float) baseHeight);
-
-    // Background
-    g.setGradientFill (ColourGradient (UF::bgTop, b.getCentreX(), 0.0f, UF::bgBottom, b.getCentreX(), b.getBottom(), false));
-    g.fillRect (b);
-
-    g.setGradientFill (ColourGradient (UF::accentA.withAlpha (0.07f), b.getCentreX(), 300.0f,
-                                       Colours::transparentBlack, b.getCentreX() + 420.0f, 300.0f, true));
-    g.fillRect (b);
-
-    // Cards
-    for (auto r : { rGainCard, rTgtCard, rCtlCard, rKnobCard, rBtnCard })
-        UF::drawCard (g, r.toFloat(), 10.0f);
-
-    // Header
-    auto header = rHeader.toFloat().reduced (20.0f, 0.0f);
-
-    // logo mark: a wave settling into a flat line
+    PopupMenu menu;
+    const int current = currentPreset();
+    const char* group = nullptr;
+    for (int i = 0; i < kNumPresets; ++i)
     {
-        auto mark = header.removeFromLeft (34.0f).withSizeKeepingCentre (34.0f, 24.0f);
-        Path wave;
-        const int steps = 60;
-        for (int i = 0; i <= steps; ++i)
+        const auto& pr = kPresets[i];
+        if (pr.group != nullptr && (group == nullptr || String (group) != pr.group))
         {
-            const float t   = (float) i / (float) steps;
-            const float amp = (1.0f - t) * (1.0f - t) * mark.getHeight() * 0.48f;
-            const float x   = mark.getX() + t * mark.getWidth();
-            const float y   = mark.getCentreY() + amp * std::sin (t * MathConstants<float>::twoPi * 2.5f);
-            if (i == 0) wave.startNewSubPath (x, y); else wave.lineTo (x, y);
+            group = pr.group;
+            menu.addSectionHeader (pr.group);
         }
-        ColourGradient wg (UF::accentB, mark.getX(), 0.0f, UF::accentA, mark.getRight(), 0.0f, false);
-        g.setGradientFill (wg);
-        g.strokePath (wave, PathStrokeType (2.4f, PathStrokeType::curved, PathStrokeType::rounded));
+        menu.addItem (i + 1, pr.name, true, i == current);
     }
 
-    header.removeFromLeft (12.0f);
+    presetButton.open = true;
+    presetButton.repaint();
 
-    AttributedString title;
-    title.append ("UNITY", UF::caps (24.0f, true).withExtraKerningFactor (0.10f), UF::text);
-    title.append ("FLOW",  UF::caps (24.0f, false).withExtraKerningFactor (0.10f), UF::accentA);
-    title.append ("   AUTO GAIN STAGING", UF::caps (10.5f, true), UF::textDim);
-    title.setJustification (Justification::centredLeft);
-    title.draw (g, header.withWidth (420.0f));
-
-    // status
-    auto status = header.removeFromRight (240.0f);
-    g.setFont (UF::caps (10.5f));
-    g.setColour (UF::textFaint);
-    g.drawText ("v1.0", status.removeFromRight (34.0f), Justification::centredRight, false);
-    status.removeFromRight (14.0f);
-
-    auto statusTxt = status;
-    g.setColour (statusColour);
-    g.drawText (statusText, statusTxt, Justification::centredRight, false);
-
-    GlyphArrangement ga;
-    ga.addLineOfText (UF::caps (10.5f), statusText, 0.0f, 0.0f);
-    const float txtW = ga.getBoundingBox (0, -1, true).getWidth();
-    auto led = Rectangle<float> (8.0f, 8.0f).withCentre ({ status.getRight() - txtW - 14.0f, status.getCentreY() });
-    const float glow = 0.25f + 0.25f * (0.5f + 0.5f * std::sin (pulse));
-    g.setColour (statusColour.withAlpha (glow));
-    g.fillEllipse (led.expanded (4.0f));
-    g.setColour (statusColour);
-    g.fillEllipse (led);
-
-    // header divider
-    g.setGradientFill (ColourGradient (Colours::white.withAlpha (0.0f), 0.0f, 0.0f,
-                                       Colours::white.withAlpha (0.10f), b.getCentreX(), 0.0f, true));
-    g.fillRect (16.0f, 56.0f, b.getWidth() - 32.0f, 1.0f);
-
-    // footer hint
-    g.setFont (UF::font (9.5f));
-    g.setColour (UF::textFaint);
-    g.drawText (String (CharPointer_UTF8 ("Insert first in the chain  \xc2\xb7  double-click a knob to reset")),
-                Rectangle<float> (84.0f, 488.0f, 652.0f, 12.0f), Justification::centred, false);
+    SafePointer<UnityFlowEditor> safe (this);
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&presetButton).withMinimumWidth (232),
+                        [safe] (int result)
+                        {
+                            if (safe == nullptr) return;
+                            safe->presetButton.open = false;
+                            safe->presetButton.repaint();
+                            if (result <= 0) return;
+                            if (auto* param = safe->proc.apvts.getParameter (ParamIDs::preset))
+                            {
+                                param->beginChangeGesture();
+                                param->setValueNotifyingHost (param->convertTo0to1 ((float) (result - 1)));
+                                param->endChangeGesture();
+                            }
+                        });
 }
 
-void UnityFlowAudioProcessorEditor::timerCallback()
+void UnityFlowEditor::timerCallback()
 {
-    const float in     = proc.meterIn.load();
-    const float out    = proc.meterOut.load();
-    const float gain   = proc.meterGain.load();
-    const bool  gated  = proc.meterGated.load();
+    auto& r = proc.readings();
+    auto& s = proc.apvts;
 
-    const float target = proc.apvts.getRawParameterValue (ParamIDs::target)->load();
-    const float range  = proc.apvts.getRawParameterValue (ParamIDs::range)->load();
-    const bool  freeze = proc.apvts.getRawParameterValue (ParamIDs::freeze)->load() > 0.5f;
-    const bool  bypass = proc.apvts.getRawParameterValue (ParamIDs::bypass)->load() > 0.5f;
-    const int   mode   = (int) std::lround (proc.apvts.getRawParameterValue (ParamIDs::mode)->load());
+    bypassed   = s.getRawParameterValue (ParamIDs::bypass)->load() > 0.5f;
+    targetAuto = s.getRawParameterValue (ParamIDs::targetAuto)->load() > 0.5f;
+    thrAuto    = s.getRawParameterValue (ParamIDs::thrAuto)->load() > 0.5f;
 
-    inMeter.setTarget (target);
-    outMeter.setTarget (target);
-    inMeter.setLevel (in);
-    outMeter.setLevel (out);
-    history.push (in, out, target);
-    gainDisplay.set (gain, range, ! bypass);
-    targetKnob.setSubtitle (mode == 1 ? "LUFS" : "dBFS RMS");
+    gainDb     = r.gainDb.load();
+    inRms      = r.inRmsStereoDb.load();
+    outRms     = r.outRmsStereoDb.load();
+    targetDb   = targetAuto ? r.targetDb.load() : s.getRawParameterValue (ParamIDs::target)->load();
+    thresholdDb= thrAuto ? r.thresholdDb.load() : s.getRawParameterValue (ParamIDs::threshold)->load();
+    noiseDb    = r.noiseFloorDb.load();
+    refDb      = r.referenceDb.load();
+    hasRef     = r.hasReference.load();
+    deltaDb    = r.deltaDb.load();
+    analyzing  = r.analyzing.load();
+    locked     = r.referenceLocked.load();
+    progress   = r.progress.load();
 
-    juce::String newText;
-    juce::Colour newColour;
+    const float inPk[2]  = { linToDb (r.inPeak[0].exchange (0.0f)),  linToDb (r.inPeak[1].exchange (0.0f)) };
+    const float outPk[2] = { linToDb (r.outPeak[0].exchange (0.0f)), linToDb (r.outPeak[1].exchange (0.0f)) };
+    meterIn.setLevels (r.inRmsDb[0].load(), r.inRmsDb[1].load(), inPk[0], inPk[1]);
+    meterOut.setLevels (r.outRmsDb[0].load(), r.outRmsDb[1].load(), outPk[0], outPk[1]);
 
-    if (bypass)      { newText = "BYPASSED";            newColour = UF::red; }
-    else if (freeze) { newText = "FROZEN";              newColour = UF::accentB; }
-    else if (gated)  { newText = juce::String (juce::CharPointer_UTF8 ("HOLD  \xc2\xb7  BELOW GATE")); newColour = UF::amber; }
-    else             { newText = "ADAPTING";            newColour = UF::accentA; }
+    const float outPkNow = jmax (outPk[0], outPk[1]);
+    if (outPkNow > outPeakHold) { outPeakHold = outPkNow; outPeakFrames = 45; }
+    else if (--outPeakFrames < 0) outPeakHold = jmax (-150.0f, outPeakHold - 0.5f);
 
-    statusText = newText;
-    statusColour = newColour;
+    history.push (inRms, outRms, bypassed ? 0.0f : gainDb, (targetAuto && ! hasRef) ? -150.0f : targetDb, thresholdDb, ! thrAuto);
+
+    targetKnob.refresh();
+    thresholdKnob.refresh();
+    targetPill.setButtonText (targetAuto ? "AUTO" : "MANUAL");
+    thresholdPill.setButtonText (thrAuto ? "AUTO" : "MANUAL");
+    analyzeButton.setEnabled (targetAuto);
+    analyzeButton.setState (analyzing, locked, progress);
+    presetButton.setPresetName (kPresets[currentPreset()].name);
 
     pulse += 0.18f;
-    if (pulse > juce::MathConstants<float>::twoPi)
-        pulse -= juce::MathConstants<float>::twoPi;
+    if (pulse > MathConstants<float>::twoPi) pulse -= MathConstants<float>::twoPi;
 
     panel.repaint (rHeader);
+    panel.repaint (rGain.toNearestInt());
+    panel.repaint (rTarget.toNearestInt());
+    panel.repaint (rOutput.toNearestInt());
+    panel.repaint (rThresh.toNearestInt());
+    panel.repaint (rAnalyze.toNearestInt());
+}
+
+void UnityFlowEditor::paintPanel (Graphics& g)
+{
+    const auto W = (float) theme::baseWidth, H = (float) theme::baseHeight;
+
+    // ---------------------------------------------------------------- background
+    g.setGradientFill (ColourGradient (theme::bgTop, 0.0f, 0.0f, theme::bgBottom, 0.0f, H, false));
+    g.fillAll();
+    g.setGradientFill (ColourGradient (theme::accentA.withAlpha (0.07f), 410.0f, 300.0f, Colours::transparentBlack, 830.0f, 300.0f, true));
+    g.fillAll();
+
+    // ---------------------------------------------------------------- header
+    {
+        Path wave;
+        for (int i = 0; i <= 60; ++i)
+        {
+            const float t = (float) i / 60.0f, amp = (1.0f - t) * (1.0f - t) * 11.5f;
+            const float x = 20.0f + t * 34.0f, y = 28.0f + amp * std::sin (t * MathConstants<float>::pi * 5.0f);
+            if (i == 0) wave.startNewSubPath (x, y); else wave.lineTo (x, y);
+        }
+        g.setGradientFill (ColourGradient (theme::accentB, 20.0f, 0.0f, theme::accentA, 54.0f, 0.0f, false));
+        g.strokePath (wave, PathStrokeType (2.4f, PathStrokeType::curved, PathStrokeType::rounded));
+
+        const auto fUnity = theme::bold (24.0f, 0.1f), fFlow = theme::regular (24.0f, 0.1f);
+        g.setFont (fUnity);
+        g.setColour (theme::text);
+        g.drawText ("UNITY", Rectangle<float> (66.0f, 4.0f, 120.0f, 32.0f), Justification::centredLeft, false);
+        const float uw = theme::textWidth (fUnity, "UNITY") - 1.0f;
+        g.setFont (fFlow);
+        g.setColour (theme::accentA);
+        g.drawText ("FLOW", Rectangle<float> (66.0f + uw, 4.0f, 120.0f, 32.0f), Justification::centredLeft, false);
+
+        g.setFont (theme::caps (8.5f, 0.3f));
+        g.setColour (theme::textDim);
+        g.drawText ("PROFESSIONAL AUTO GAIN STAGING", Rectangle<float> (67.0f, 35.0f, 240.0f, 12.0f), Justification::centredLeft, false);
+
+        // status
+        String status; Colour sc;
+        if (bypassed)              { status = "BYPASSED"; sc = theme::red; }
+        else if (! targetAuto)     { status = "MANUAL TARGET"; sc = theme::accentB; }
+        else if (analyzing)        { status = "LEARNING " + String ((int) std::round (progress * 100.0f)) + "%"; sc = theme::accentA; }
+        else if (locked)           { status = String (CharPointer_UTF8 ("UNITY \xc2\xb7 LOCKED")); sc = theme::accentB; }
+        else                       { status = String (CharPointer_UTF8 ("UNITY \xc2\xb7 AUTO")); sc = theme::accentA; }
+        const auto fs = theme::caps (10.5f, 0.14f);
+        g.setFont (fs);
+        g.setColour (sc);
+        g.drawText (status, Rectangle<float> (500.0f, 20.0f, 150.0f, 16.0f), Justification::centredRight, false);
+        const float sw = theme::textWidth (fs, status);
+        const Point<float> led (650.0f - sw - 14.0f, 28.0f);
+        g.setColour (sc.withAlpha (0.25f + 0.25f * (0.5f + 0.5f * std::sin (pulse))));
+        g.fillEllipse (Rectangle<float> (16.0f, 16.0f).withCentre (led));
+        g.setColour (sc);
+        g.fillEllipse (Rectangle<float> (8.0f, 8.0f).withCentre (led));
+
+        g.setColour (Colours::white.withAlpha (0.08f));
+        g.fillRect (666.0f, 14.0f, 1.0f, 28.0f);
+
+        // signature
+        g.setFont (theme::caps (7.5f, 0.34f));
+        g.setColour (theme::textDim);
+        g.drawText ("DESIGNED BY", Rectangle<float> (680.0f, 8.0f, 118.0f, 10.0f), Justification::centredRight, false);
+        const auto fSig = theme::script (24.0f);
+        g.setGradientFill ([] {
+            ColourGradient cg (Colours::white, 712.0f, 0.0f, theme::accentB, 800.0f, 0.0f, false);
+            cg.addColour (0.35, Colour (0xffd6fbf3));
+            cg.addColour (0.72, theme::accentA);
+            return cg; }());
+        g.setFont (fSig);
+        g.drawText ("Nacho Peace", Rectangle<float> (660.0f, 15.0f, 139.0f, 32.0f), Justification::centredRight, false);
+        Path swash;
+        swash.startNewSubPath (712.0f, 46.0f);
+        swash.cubicTo (738.0f, 43.5f, 764.0f, 48.0f, 801.0f, 44.0f);
+        g.setGradientFill (ColourGradient (theme::accentA.withAlpha (0.0f), 712.0f, 0.0f, theme::accentB.withAlpha (0.75f), 801.0f, 0.0f, false));
+        g.strokePath (swash, PathStrokeType (1.1f, PathStrokeType::curved, PathStrokeType::rounded));
+
+        g.setColour (Colours::white.withAlpha (0.08f));
+        g.fillRect (16.0f, 56.0f, W - 32.0f, 1.0f);
+    }
+
+    // ---------------------------------------------------------------- cards
+    for (auto r : { rGain, rTarget, rOutput, rThresh, rAnalyze })
+        theme::drawCard (g, r);
+
+    // ---- applied gain / input / output
+    {
+        const char* const titles[] = { "APPLIED GAIN", "INPUT LOUDNESS", "OUTPUT LOUDNESS" };
+        g.setFont (theme::caps (11.0f));
+        g.setColour (theme::textDim);
+        g.drawText (String (titles[dispMode]) + String (CharPointer_UTF8 ("  \xe2\x80\xba")),
+                    Rectangle<float> (96.0f, 240.0f, 182.0f, 22.0f), Justification::centred, false);
+
+        const float shownGain = bypassed ? 0.0f : gainDb;
+        String num, label; Colour lc = shownGain >= 0.0f ? theme::accentA : theme::amber;
+        if (dispMode == 0) { num = theme::signed1 (shownGain); label = shownGain >= -0.05f ? "dB  BOOST" : "dB  CUT"; }
+        else
+        {
+            const float v = dispMode == 1 ? inRms : outRms;
+            num = v <= -140.0f ? String (CharPointer_UTF8 ("-\xe2\x88\x9e")) : theme::fmt1 (v);
+            label = "dBFS RMS"; lc = theme::textDim;
+        }
+        g.setFont (theme::bold (40.0f));
+        g.setColour (bypassed ? theme::textDim : theme::text);
+        g.drawText (num, Rectangle<float> (96.0f, 264.0f, 182.0f, 50.0f), Justification::centred, false);
+        g.setFont (theme::caps (11.0f));
+        g.setColour (lc);
+        g.drawText (label, Rectangle<float> (96.0f, 320.0f, 182.0f, 16.0f), Justification::centred, false);
+
+        const Rectangle<float> bar (108.0f, 355.0f, 158.0f, 8.0f);
+        g.setColour (theme::well);
+        g.fillRoundedRectangle (bar, 4.0f);
+        const float cx = bar.getCentreX();
+        const float x2 = cx + jlimit (-1.0f, 1.0f, shownGain / 24.0f) * bar.getWidth() * 0.5f;
+        auto fill = Rectangle<float> (jmin (cx, x2), bar.getY(), std::abs (x2 - cx), bar.getHeight());
+        const Colour bc = shownGain >= 0.0f ? theme::accentA : theme::amber;
+        g.setColour (bc.withAlpha (0.25f));
+        g.fillRoundedRectangle (fill.expanded (0.0f, 3.0f), 4.0f);
+        g.setColour (bc);
+        g.fillRoundedRectangle (fill, 4.0f);
+        g.setColour (Colours::white.withAlpha (0.6f));
+        g.fillRect (cx - 0.5f, 351.0f, 1.0f, 16.0f);
+        g.setFont (theme::regular (9.0f));
+        g.setColour (theme::textFaint);
+        const Rectangle<float> lab (108.0f, 369.0f, 158.0f, 12.0f);
+        g.drawText ("-24", lab, Justification::centredLeft, false);
+        g.drawText ("0", lab, Justification::centred, false);
+        g.drawText ("+24", lab, Justification::centredRight, false);
+    }
+
+    // ---- target
+    {
+        g.setFont (theme::caps (11.0f));
+        g.setColour (theme::textDim);
+        g.drawText ("TARGET LEVEL", Rectangle<float> (306.0f, 240.0f, 208.0f, 14.0f), Justification::centred, false);
+    }
+
+    // ---- output
+    {
+        g.setFont (theme::caps (10.5f));
+        g.setColour (theme::textDim);
+        g.drawText ("OUTPUT", Rectangle<float> (542.0f, 240.0f, 80.0f, 14.0f), Justification::centredLeft, false);
+
+        const String delta = (targetAuto && ! bypassed) ? theme::signed1 (deltaDb) + " dB" : String (CharPointer_UTF8 ("\xe2\x80\x94"));
+        const auto fv = theme::bold (10.0f), fl = theme::regular (10.0f);
+        const float dw = theme::textWidth (fv, delta);
+        g.setFont (fv);
+        g.setColour (theme::text);
+        g.drawText (delta, Rectangle<float> (724.0f - dw - 2.0f, 240.0f, dw + 4.0f, 14.0f), Justification::centredRight, false);
+        g.setFont (fl);
+        g.setColour (theme::textMid);
+        g.drawText (String (CharPointer_UTF8 ("\xce\x94 vs input")), Rectangle<float> (600.0f, 240.0f, 124.0f - dw - 6.0f, 14.0f), Justification::centredRight, false);
+
+        const float pk = outPeakHold, rms = outRms;
+        const float dyn = (pk > -140.0f && rms > -140.0f) ? pk - rms : 0.0f;
+        struct Cell { const char* label; String value; Colour c; const char* unit; };
+        auto dbv = [] (float v) { return v <= -140.0f ? String (CharPointer_UTF8 ("-\xe2\x88\x9e")) : theme::fmt1 (v); };
+        const Cell cells[3] = { { "PEAK", dbv (pk), theme::text, "dBFS" },
+                                { "RMS", dbv (rms), theme::accentA, "dBFS" },
+                                { "DYN", theme::fmt1 (dyn), theme::text, "dB" } };
+        const float cw = (182.0f - 10.0f) / 3.0f;
+        for (int i = 0; i < 3; ++i)
+        {
+            const Rectangle<float> c (542.0f + i * (cw + 5.0f), 262.0f, cw, 120.0f);
+            g.setColour (theme::button);
+            g.fillRoundedRectangle (c, 8.0f);
+            g.setColour (Colours::white.withAlpha (0.09f));
+            g.drawRoundedRectangle (c.reduced (0.5f), 8.0f, 1.0f);
+            g.setFont (theme::caps (9.5f));
+            g.setColour (theme::textDim);
+            g.drawText (cells[i].label, Rectangle<float> (c.getX(), 296.0f, cw, 13.0f), Justification::centred, false);
+            g.setFont (theme::bold (18.0f));
+            g.setColour (cells[i].c);
+            g.drawText (cells[i].value, Rectangle<float> (c.getX(), 311.0f, cw, 24.0f), Justification::centred, false);
+            g.setFont (theme::regular (9.0f));
+            g.setColour (theme::textDim);
+            g.drawText (cells[i].unit, Rectangle<float> (c.getX(), 337.0f, cw, 12.0f), Justification::centred, false);
+        }
+    }
+
+    // ---- threshold
+    {
+        g.setFont (theme::caps (10.5f));
+        g.setColour (theme::textDim);
+        g.drawText ("THRESHOLD", Rectangle<float> (158.0f, 416.0f, 90.0f, 14.0f), Justification::centredLeft, false);
+        g.setFont (theme::bold (14.0f));
+        g.setColour (theme::amber);
+        g.drawText (theme::fmt1 (thresholdDb) + " dB", Rectangle<float> (158.0f, 433.0f, 76.0f, 18.0f), Justification::centredLeft, false);
+        g.setFont (theme::regular (9.5f));
+        g.setColour (theme::textMid);
+        const String sub = thrAuto ? ((noiseDb > -140.0f && noiseDb < thresholdDb - 3.0f) ? "Noise floor " + theme::fmt1 (noiseDb) + " dB"
+                                                                                        : String ("Ignores audio below this"))
+                                   : String ("Double-click knob for AUTO");
+        g.drawText (sub, Rectangle<float> (158.0f, 454.0f, 128.0f, 13.0f), Justification::centredLeft, true);
+    }
+
+    // ---- analyze / reference
+    {
+        String title, value;
+        if (! targetAuto)      { title = "MANUAL"; value = "Fixed target"; }
+        else if (analyzing)    { title = "LISTENING"; value = String (CharPointer_UTF8 ("\xe2\x80\xa6")); }
+        else                   { title = "REFERENCE"; value = hasRef ? theme::fmt1 (refDb) + " RMS" : String (CharPointer_UTF8 ("\xe2\x80\x94")); }
+        g.setFont (theme::caps (8.5f));
+        g.setColour (theme::textDim);
+        g.drawText (title, Rectangle<float> (662.0f, 427.0f, 66.0f, 12.0f), Justification::centredLeft, false);
+        g.setFont (theme::bold (12.5f));
+        g.setColour (theme::text);
+        g.drawText (value, Rectangle<float> (662.0f, 442.0f, 70.0f, 16.0f), Justification::centredLeft, false);
+    }
+
+    // ---------------------------------------------------------------- footer
+    {
+        const Rectangle<float> band (0.0f, 496.0f, W, 32.0f);
+        g.setColour (Colours::black.withAlpha (0.35f));
+        g.fillRect (band);
+        g.setColour (Colours::white.withAlpha (0.08f));
+        g.fillRect (0.0f, 496.0f, W, 1.0f);
+
+        const auto fb = theme::caps (11.0f), fr = theme::regular (11.0f, 0.08f);
+        float x = 20.0f;
+        g.setFont (fb); g.setColour (theme::text);
+        g.drawText ("UNITY", Rectangle<float> (x, 496.0f, 80.0f, 32.0f), Justification::centredLeft, false);
+        x += theme::textWidth (fb, "UNITY") + 1.0f;
+        g.setColour (theme::accentA);
+        g.drawText ("FLOW", Rectangle<float> (x, 496.0f, 80.0f, 32.0f), Justification::centredLeft, false);
+        x += theme::textWidth (fb, "FLOW") + 6.0f;
+        g.setFont (fr); g.setColour (theme::textMid);
+        g.drawText ("v" + String (JucePlugin_VersionString), Rectangle<float> (x, 496.0f, 60.0f, 32.0f), Justification::centredLeft, false);
+
+        g.setFont (theme::regular (10.5f, 0.04f));
+        g.setColour (theme::textMid);
+        g.drawText (String (CharPointer_UTF8 ("Insert first in the chain  \xc2\xb7  Same level in, same level out")),
+                    band, Justification::centred, false);
+
+        g.setFont (fb); g.setColour (theme::text);
+        g.drawText ("PEACE AUDIO LABS", Rectangle<float> (560.0f, 496.0f, 240.0f, 32.0f), Justification::centredRight, false);
+    }
+}
+
+void UnityFlowEditor::paintPanelOver (Graphics& g)
+{
+    // value inside the big target knob
+    const String value = (targetAuto && ! hasRef) ? String (CharPointer_UTF8 ("\xe2\x80\x94")) : theme::fmt1 (targetDb);
+    g.setFont (theme::bold (28.0f));
+    g.setColour (theme::text);
+    g.drawText (value, Rectangle<float> (350.0f, 326.0f, 120.0f, 34.0f), Justification::centred, false);
+    g.setFont (theme::caps (9.5f));
+    g.setColour (theme::accentA);
+    g.drawText (targetAuto ? String (CharPointer_UTF8 ("AUTO \xc2\xb7 UNITY")) : String ("dBFS RMS"),
+                Rectangle<float> (350.0f, 362.0f, 120.0f, 13.0f), Justification::centred, false);
 }
