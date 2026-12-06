@@ -18,23 +18,25 @@ struct PresetInfo
 {
     const char* name;
     const char* group;   // nullptr = no group (Default)
-    int style;           // 0 fast, 1 medium, 2 slow, 3 gentle
+    int style;           // 0 AUTO (detects the sound), 3 drums
     float rangeDb;
 };
 
 inline constexpr PresetInfo kPresets[] = {
-    { "Default",        nullptr,              1, 10.0f },
+    // style 0 = AUTO: the plug-in detects the kind of sound by itself (sustained, note by
+    // note, pads) and levels it accordingly. Presets only set how far it may correct.
+    { "Default",        nullptr,              0, 10.0f },
     { "Rap Vocal",      "VOCALS",             0, 12.0f },
-    { "Sung Vocal",     "VOCALS",             1, 10.0f },
-    { "Backing Vocals", "VOCALS",             2,  9.0f },
+    { "Sung Vocal",     "VOCALS",             0, 10.0f },
+    { "Backing Vocals", "VOCALS",             0,  9.0f },
     { "Kick",           "DRUMS & PERCUSSION", 3,  4.0f },
     { "Snare",          "DRUMS & PERCUSSION", 3,  4.0f },
     { "Hi-Hat",         "DRUMS & PERCUSSION", 3,  4.0f },
     { "Percussion",     "DRUMS & PERCUSSION", 3,  4.0f },
-    { "Bass / 808",     "INSTRUMENTS",        2,  6.0f },
-    { "Pads",           "INSTRUMENTS",        2,  8.0f },
-    { "Rhythm Guitar",  "INSTRUMENTS",        1,  8.0f },
-    { "Lead Guitar",    "INSTRUMENTS",        1, 10.0f },
+    { "Bass / 808",     "INSTRUMENTS",        0, 10.0f },
+    { "Pads",           "INSTRUMENTS",        0,  8.0f },
+    { "Rhythm Guitar",  "INSTRUMENTS",        0, 10.0f },
+    { "Lead Guitar",    "INSTRUMENTS",        0, 10.0f },
     { "Plucks",         "INSTRUMENTS",        0, 12.0f },
     { "Strings / Violin", "INSTRUMENTS",      0, 12.0f },   // added last: saved sessions keep their preset
 };
