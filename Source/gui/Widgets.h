@@ -164,10 +164,15 @@ public:
         autoAtt.setValueAsCompleteGesture (1.0f);
     }
 
-    void mouseWheelMove (const juce::MouseEvent&, const juce::MouseWheelDetails& w) override
+    void mouseWheelMove (const juce::MouseEvent& e, const juce::MouseWheelDetails& w) override
     {
+        // In AUTO the wheel never switches to manual (scrolling the DAW over the window
+        // must not change the mode): only a drag does. Pass the scroll on to the host.
         if (autoOn)
-            autoAtt.setValueAsCompleteGesture (0.0f);
+        {
+            Component::mouseWheelMove (e, w);
+            return;
+        }
         const float step = (maxValue - minValue) / (w.isSmooth ? 400.0f : 60.0f);
         valueAtt.setValueAsCompleteGesture (juce::jlimit (minValue, maxValue,
                                             getDisplayValue() + (w.deltaY > 0 ? step : -step)));
