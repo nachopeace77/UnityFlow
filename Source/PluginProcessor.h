@@ -36,6 +36,7 @@ inline constexpr PresetInfo kPresets[] = {
     { "Rhythm Guitar",  "INSTRUMENTS",        1,  8.0f },
     { "Lead Guitar",    "INSTRUMENTS",        1, 10.0f },
     { "Plucks",         "INSTRUMENTS",        0, 12.0f },
+    { "Strings / Violin", "INSTRUMENTS",      0, 12.0f },   // added last: saved sessions keep their preset
 };
 inline constexpr int kNumPresets = (int) (sizeof (kPresets) / sizeof (kPresets[0]));
 
