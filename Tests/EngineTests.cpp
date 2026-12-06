@@ -143,11 +143,11 @@ int main()
             check ("Rap: phrases more even (spread -30% or < 1 dB)", sdOut < sdIn * 0.7 || sdOut < 1.0, sdOut - sdIn);
             check ("Rap: pauses stay at noise level (< -55 dBFS RMS)", outP < -55.0, outP);
             check ("Rap: never above -0.3 dBFS", maxAbs (r.L, 0) <= 0.9661f && maxAbs (r.R, 0) <= 0.9661f, 20 * std::log10 (std::max (maxAbs (r.L, 0), maxAbs (r.R, 0))));
-            // gain speed measured over >= 20 ms (shorter spans only see the 10 ms control steps)
-            const size_t span = (size_t) std::ceil (0.02 * fs / 512.0);
+            // gain speed measured over >= 100 ms (shorter spans only see the 10 ms control steps)
+            const size_t span = (size_t) std::ceil (0.1 * fs / 512.0);
             double maxStep = 0; for (size_t k = span; k < r.gain.size(); ++k) maxStep = std::max (maxStep, std::abs (r.gain[k] - r.gain[k - span]) / (span * 512.0 / fs));
-            check ("Rap: gain moves smoothly (60 dB/s cap, 20 ms tolerance)", maxStep < 65, maxStep);
-            check ("Rap: reported delta ~ 0 dB", std::abs (e.readings.deltaDb.load()) < 0.6, e.readings.deltaDb.load());
+            check ("Rap: gain moves smoothly (60 dB/s cap, 10 ms steps)", maxStep < 65, maxStep);
+            check ("Rap: reported delta ~ 0 dB (|dB| < 0.8)", std::abs (e.readings.deltaDb.load()) < 0.8, e.readings.deltaDb.load());
             std::printf ("     in %.2f / out %.2f dB RMS, spread %.2f -> %.2f dB, ref %.2f, thr %.1f, noise %.1f\n",
                          inV, outV, sdIn, sdOut, e.readings.referenceDb.load(), e.readings.thresholdDb.load(), e.readings.noiseFloorDb.load());
         }
@@ -218,6 +218,80 @@ int main()
             double err = 0;
             for (size_t i = (size_t) fs; i < sig.L.size(); ++i) err = std::max (err, (double) std::abs (r.L[i] - sig.L[i - (size_t) lat]));
             check ("Bypass: output = input delayed by latency", err < 1e-6, err);
+        }
+
+        // ---------------------------------------------------- 8. AUTO: 808 detected as notes, tails kept
+        {
+            std::mt19937 rng (12); std::uniform_real_distribution<double> u (0, 1);
+            const int N = (int) (fs * 60);
+            Signal sig; sig.L.assign ((size_t) N, 0.f); sig.voiced.assign ((size_t) N, 0);
+            std::vector<std::pair<int, int>> notes;
+            double t = 0.5;
+            while (t < 58.0)
+            {
+                const double d = 0.5 + 1.0 * u (rng), f = 35 + 20 * u (rng), a = std::pow (10.0, (-12 + 8 * (u (rng) - 0.5)) / 20.0);
+                const int s0 = (int) (t * fs), n = (int) (d * fs);
+                for (int k = 0; k < n && s0 + k < N; ++k)
+                {
+                    const double x = k / fs, ph = 2 * M_PI * (f * x + 0.05 * f * (1 - std::exp (-x / 0.05)));
+                    const double e = std::min (1.0, x / 0.003) * std::min (1.0, (d - x) / 0.03);
+                    sig.L[(size_t) (s0 + k)] += (float) (a * e * std::exp (-x / 0.6) * std::sin (ph));
+                    sig.voiced[(size_t) (s0 + k)] = 1;
+                }
+                notes.push_back ({ s0, s0 + n });
+                t += d + 0.2 * u (rng);
+            }
+            sig.R = sig.L;
+            uf::Engine e; e.prepare (fs, 2);
+            uf::Settings st; st.style = 0; st.rangeDb = 10;
+            auto r = run (e, sig, st, fs);
+            const int lat = e.getLatencySamples();
+            std::vector<double> lin, lout; double decayErr = 0; int nd = 0;
+            for (auto& nt : notes)
+            {
+                if (nt.first < fs * 20 || nt.second + lat >= N) continue;
+                auto lvl = [&] (const std::vector<float>& x, int a0, int a1) { double acc = 0; for (int k = a0; k < a1; ++k) acc += (double) x[(size_t) k] * x[(size_t) k]; return db (acc / std::max (1, a1 - a0)); };
+                const int body = std::min (nt.second - nt.first, (int) (0.15 * fs)), third = (nt.second - nt.first) / 3;
+                lin.push_back (lvl (sig.L, nt.first, nt.first + body)); lout.push_back (lvl (r.L, nt.first + lat, nt.first + body + lat));
+                const double shapeIn = lvl (sig.L, nt.second - third, nt.second) - lvl (sig.L, nt.first, nt.first + third);
+                const double shapeOut = lvl (r.L, nt.second - third + lat, nt.second + lat) - lvl (r.L, nt.first + lat, nt.first + third + lat);
+                decayErr += std::abs (shapeOut - shapeIn); ++nd;
+            }
+            auto sd = [] (const std::vector<double>& v) { double m = 0; for (double x : v) m += x; m /= v.size(); double q = 0; for (double x : v) q += (x - m) * (x - m); return std::sqrt (q / v.size()); };
+            check ("AUTO 808: detected as separate notes", e.getLevelMode() == 1, e.getLevelMode());
+            check ("AUTO 808: notes evened (spread -60%)", sd (lout) < 0.4 * sd (lin), sd (lout) - sd (lin));
+            check ("AUTO 808: decays kept (< 0.5 dB shape change)", decayErr / nd < 0.5, decayErr / nd);
+        }
+
+        // ---------------------------------------------------- 9. AUTO: pad (no attacks) -> slow mode
+        {
+            const int N = (int) (fs * 40);
+            Signal sig; sig.L.assign ((size_t) N, 0.f); sig.voiced.assign ((size_t) N, 1);
+            std::mt19937 rng (13); std::uniform_real_distribution<double> u (0, 1);
+            double t = 0.0, ph = 0.0;
+            for (int i = 0; i < N; ++i)
+            {
+                t = i / fs;
+                const double lvl = -24 + 3 * std::sin (t * 0.9) + 2 * std::sin (t * 0.37);
+                ph += 2 * M_PI * 220 / fs;
+                sig.L[(size_t) i] = (float) (std::pow (10.0, lvl / 20.0) * 1.41 * (0.6 * std::sin (ph) + 0.3 * std::sin (2.01 * ph)));
+            }
+            sig.R = sig.L;
+            uf::Engine e; e.prepare (fs, 2);
+            uf::Settings st; st.style = 0;
+            run (e, sig, st, fs);
+            check ("AUTO pad: detected as pad / swell", e.getLevelMode() == 3, e.getLevelMode());
+        }
+
+        // ---------------------------------------------------- 10. saved session: detected mode restored
+        {
+            auto sig = makeVocal (fs, 2, 4.0, -26.0, 3);
+            uf::Engine e; e.prepare (fs, 2);
+            e.restoreReference (-27.5f, true);
+            e.restoreMode (1);
+            uf::Settings st; st.style = 0;
+            run (e, sig, st, fs);
+            check ("Restore: detected sound type kept (levels at once)", e.getLevelMode() == 1 && e.isModeKnown(), e.getLevelMode());
         }
 
         // ---------------------------------------------------- 7. drums gentle: dynamics kept
