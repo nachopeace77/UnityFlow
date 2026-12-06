@@ -322,6 +322,7 @@ private:
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
                     hasRef = true; locked = true; analyzing = false;
+                    pinLT = poutLT = trimN = pinD = poutD = dCount = 0.0;   // unity loop learns from the leveled part only
                     progressShown = 1.0f;
                 }
                 else
@@ -376,7 +377,7 @@ private:
         if (active && haveTarget)
         {
             double g = target - detDb;
-            const double db = 0.75;                           // soft dead band
+            const double db = styleIndex == 3 ? 0.75 : 0.25;  // soft dead band (gentle keeps a wide one)
             g = std::abs (g) < db ? 0.0 : g - std::copysign (db, g);
             gStar = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
         }
@@ -386,7 +387,7 @@ private:
         // ---- smooth + slew-limit the correction
         const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt));
         double next = gRide + ga * (gStar - gRide);
-        const double up = slewDbPerSec * 0.01, down = up * 2.0;
+        const double up = slewDbPerSec * 0.01, down = up * 1.3;
         next = std::clamp (next, gRide - down, gRide + up);
         gRide = next;
 
@@ -424,7 +425,9 @@ private:
             gApplied = std::min (gTotal, std::max (0.0, maxBoost));
         readings.guardActive.store (! s.bypass && gTotal > gApplied + 0.1);
 
-        gBlock = gApplied;
+        // final smoothing: never faster than 60 dB/s. The peak guard sees peaks 250 ms ahead,
+        // so a guard cut still lands before the peak (the -0.3 dBFS limiter catches the rest)
+        gBlock = std::clamp (gApplied, gBlock - 0.6, gBlock + 0.6);
         trimApplied = (s.targetAuto ? trim : 0.0);
         readings.gainDb.store (s.bypass ? 0.0f : (float) gSample);
 
@@ -493,10 +496,12 @@ private:
         style = std::clamp (style, 0, 3);
         if (style == styleIndex) return;
         styleIndex = style;
+        // fast and medium follow note-to-note changes (a 300 ms RMS evened out in ~0.1 s);
+        // slow is for sustained sounds, gentle only rides the long-term level (drums)
         //                     fast  medium slow  gentle
-        static constexpr double det[]  { 0.5,  0.9,  1.6,  1.6 };
-        static constexpr double gain[] { 0.35, 0.6,  1.2,  1.0 };
-        static constexpr double slew[] { 24.0, 12.0, 6.0,  4.0 };
+        static constexpr double det[]  { 0.06, 0.12, 0.4,  1.6 };
+        static constexpr double gain[] { 0.06, 0.10, 0.35, 1.0 };
+        static constexpr double slew[] { 45.0, 35.0, 20.0, 4.0 };
         detTau = det[style]; gainTau = gain[style]; slewDbPerSec = slew[style];
     }
 
