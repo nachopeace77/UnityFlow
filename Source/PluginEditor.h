@@ -4,6 +4,7 @@
 #include "PluginProcessor.h"
 #include "gui/Theme.h"
 #include "gui/Widgets.h"
+#include "gui/Tutorial.h"
 
 class UnityLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -48,7 +49,17 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
 
+    /** Language of the interface (saved for every instance on this computer). */
+    void setSpanish (bool spanish, bool save = true);
+    /** Snapshot / test hook: -1 hides the tour without marking it as seen. */
+    void showTutorialStep (int step);
+
 private:
+    juce::String tr (const char* en, const char* es) const { return juce::String (juce::CharPointer_UTF8 (spanish ? es : en)); }
+    void applyLanguage();
+    void showSettingsMenu();
+    void startTutorial();
+    std::vector<TutorialOverlay::Step> tutorialSteps() const;
     void timerCallback() override;
     void paintPanel (juce::Graphics&);
     void paintPanelOver (juce::Graphics&);
@@ -77,6 +88,12 @@ private:
     PillButton targetPill { theme::accentA }, thresholdPill { theme::amber };
     AnalyzeButton analyzeButton;
     juce::TextButton gainTitleHit;
+    GearButton gearButton;
+    TutorialOverlay tutorial;
+
+    // per-computer settings (language, tour seen). Owned here, never static.
+    std::unique_ptr<juce::PropertiesFile> settings;
+    bool spanish = false;
     juce::TooltipWindow tooltips { this, 700 };
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, targetAutoAtt, thrAutoAtt;

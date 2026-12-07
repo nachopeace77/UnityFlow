@@ -30,8 +30,9 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
 
     for (auto* c : std::initializer_list<Component*> { &presetButton, &bypassButton, &history, &meterIn, &meterOut,
                                                        &targetKnob, &thresholdKnob, &targetPill, &thresholdPill,
-                                                       &analyzeButton, &gainTitleHit })
+                                                       &analyzeButton, &gainTitleHit, &gearButton })
         panel.addAndMakeVisible (c);
+    addChildComponent (tutorial);              // above the panel and everything it paints
 
     presetButton.setBounds (306, 13, 150, 30);
     bypassButton.setBounds (464, 13, 30, 30);
@@ -44,21 +45,37 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
     thresholdPill.setBounds (234, 434, 46, 20);
     analyzeButton.setBounds (542, 422, 110, 48);
     gainTitleHit.setBounds (96, 240, 182, 22);
+    gearButton.setBounds (626, 500, 24, 24);
+    tutorial.setBounds (0, 0, theme::baseWidth, theme::baseHeight);
 
     gainTitleHit.setAlpha (0.0f);
     gainTitleHit.setMouseCursor (MouseCursor::PointingHandCursor);
-    gainTitleHit.setTooltip ("Click to show applied gain, input or output level");
     gainTitleHit.onClick = [this] { dispMode = (dispMode + 1) % 3; panel.repaint (rGain.toNearestInt()); };
 
     presetButton.onClick = [this] { showPresetMenu(); };
-    presetButton.setTooltip ("Presets");
+    gearButton.onClick = [this] { showSettingsMenu(); };
+    gearButton.setMouseCursor (MouseCursor::PointingHandCursor);
 
     targetPill.setClickingTogglesState (true);
     thresholdPill.setClickingTogglesState (true);
-    targetPill.setTooltip ("AUTO: the track keeps its own average level (Unity)");
-    thresholdPill.setTooltip ("AUTO: threshold follows the noise floor. Drag the knob for manual, double-click for AUTO");
-    targetKnob.setTooltip ("Drag for a manual target, double-click for AUTO");
-    thresholdKnob.setTooltip ("Drag for a manual threshold, double-click for AUTO");
+
+    // settings: language and "tour already seen", shared by every instance on this computer
+    {
+        PropertiesFile::Options o;
+        o.applicationName = "UnityFlow";
+        o.folderName = "Peace Audio Labs";
+        o.filenameSuffix = ".settings";
+        o.osxLibrarySubFolder = "Application Support";
+        o.millisecondsBeforeSaving = 0;          // write at once: no background timer
+        settings = std::make_unique<PropertiesFile> (o);
+    }
+    const String lang = settings->getValue ("language");
+    spanish = lang.isNotEmpty() ? lang == "es" : SystemStats::getUserLanguage().startsWithIgnoreCase ("es");
+    tutorial.onFinished = [this]
+    {
+        if (settings != nullptr) settings->setValue ("tutorialSeen", true);
+    };
+    applyLanguage();
 
     bypassAtt     = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::bypass, bypassButton);
     targetAutoAtt = std::make_unique<AudioProcessorValueTreeState::ButtonAttachment> (p.apvts, ParamIDs::targetAuto, targetPill);
@@ -82,12 +99,17 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
 
     timerCallback();
     startTimerHz (30);
+
+    if (! settings->getBoolValue ("tutorialSeen", false))
+        startTutorial();                          // first time on this computer
 }
 
 UnityFlowEditor::~UnityFlowEditor()
 {
     stopTimer();
     PopupMenu::dismissAllActiveMenus();
+    tutorial.onFinished = nullptr;
+    if (settings != nullptr) settings->saveIfNeeded();
     bypassAtt.reset();
     targetAutoAtt.reset();
     thrAutoAtt.reset();
@@ -105,6 +127,7 @@ void UnityFlowEditor::resized()
     const float scale = jmin ((float) getWidth() / (float) theme::baseWidth, (float) getHeight() / (float) theme::baseHeight);
     panel.setBounds (0, 0, theme::baseWidth, theme::baseHeight);
     panel.setTransform (AffineTransform::scale (scale));
+    tutorial.setTransform (AffineTransform::scale (scale));
 }
 
 int UnityFlowEditor::currentPreset() const
@@ -123,9 +146,9 @@ void UnityFlowEditor::showPresetMenu()
         if (pr.group != nullptr && (group == nullptr || String (group) != pr.group))
         {
             group = pr.group;
-            menu.addSectionHeader (pr.group);
+            menu.addSectionHeader (tr (pr.group, pr.groupEs));
         }
-        menu.addItem (i + 1, pr.name, true, i == current);
+        menu.addItem (i + 1, tr (pr.name, pr.nameEs), true, i == current);
     }
 
     presetButton.open = true;
@@ -187,7 +210,7 @@ void UnityFlowEditor::timerCallback()
     thresholdPill.setButtonText (thrAuto ? "AUTO" : "MANUAL");
     analyzeButton.setEnabled (targetAuto);
     analyzeButton.setState (analyzing, locked, progress);
-    presetButton.setPresetName (kPresets[currentPreset()].name);
+    presetButton.setPresetName (tr (kPresets[currentPreset()].name, kPresets[currentPreset()].nameEs));
 
     pulse += 0.18f;
     if (pulse > MathConstants<float>::twoPi) pulse -= MathConstants<float>::twoPi;
@@ -237,10 +260,10 @@ void UnityFlowEditor::paintPanel (Graphics& g)
 
         // status
         String status; Colour sc;
-        if (bypassed)              { status = "BYPASSED"; sc = theme::red; }
-        else if (! targetAuto)     { status = "MANUAL TARGET"; sc = theme::accentB; }
-        else if (analyzing)        { status = "LEARNING " + String ((int) std::round (progress * 100.0f)) + "%"; sc = theme::accentA; }
-        else if (locked)           { status = String (CharPointer_UTF8 ("UNITY \xc2\xb7 LOCKED")); sc = theme::accentB; }
+        if (bypassed)              { status = tr ("BYPASSED", "EN BYPASS"); sc = theme::red; }
+        else if (! targetAuto)     { status = tr ("MANUAL TARGET", "OBJETIVO MANUAL"); sc = theme::accentB; }
+        else if (analyzing)        { status = tr ("LEARNING ", "APRENDIENDO ") + String ((int) std::round (progress * 100.0f)) + "%"; sc = theme::accentA; }
+        else if (locked)           { status = tr ("UNITY \xc2\xb7 LOCKED", "UNITY \xc2\xb7 FIJADO"); sc = theme::accentB; }
         else                       { status = String (CharPointer_UTF8 ("UNITY \xc2\xb7 AUTO")); sc = theme::accentA; }
         const auto fs = theme::caps (10.5f, 0.14f);
         g.setFont (fs);
@@ -284,15 +307,16 @@ void UnityFlowEditor::paintPanel (Graphics& g)
 
     // ---- applied gain / input / output
     {
-        const char* const titles[] = { "APPLIED GAIN", "INPUT LOUDNESS", "OUTPUT LOUDNESS" };
+        const String titles[] = { tr ("APPLIED GAIN", "GANANCIA APLICADA"), tr ("INPUT LOUDNESS", "VOLUMEN DE ENTRADA"),
+                                  tr ("OUTPUT LOUDNESS", "VOLUMEN DE SALIDA") };
         g.setFont (theme::caps (11.0f));
         g.setColour (theme::textDim);
-        g.drawText (String (titles[dispMode]) + String (CharPointer_UTF8 ("  \xe2\x80\xba")),
+        g.drawText (titles[dispMode] + String (CharPointer_UTF8 ("  \xe2\x80\xba")),
                     Rectangle<float> (96.0f, 240.0f, 182.0f, 22.0f), Justification::centred, false);
 
         const float shownGain = bypassed ? 0.0f : gainDb;
         String num, label; Colour lc = shownGain >= 0.0f ? theme::accentA : theme::amber;
-        if (dispMode == 0) { num = theme::signed1 (shownGain); label = shownGain >= -0.05f ? "dB  BOOST" : "dB  CUT"; }
+        if (dispMode == 0) { num = theme::signed1 (shownGain); label = shownGain >= -0.05f ? tr ("dB  BOOST", "dB  SUBE") : tr ("dB  CUT", "dB  BAJA"); }
         else
         {
             const float v = dispMode == 1 ? inRms : outRms;
@@ -331,14 +355,14 @@ void UnityFlowEditor::paintPanel (Graphics& g)
     {
         g.setFont (theme::caps (11.0f));
         g.setColour (theme::textDim);
-        g.drawText ("TARGET LEVEL", Rectangle<float> (306.0f, 240.0f, 208.0f, 14.0f), Justification::centred, false);
+        g.drawText (tr ("TARGET LEVEL", "NIVEL OBJETIVO"), Rectangle<float> (306.0f, 240.0f, 208.0f, 14.0f), Justification::centred, false);
     }
 
     // ---- output
     {
         g.setFont (theme::caps (10.5f));
         g.setColour (theme::textDim);
-        g.drawText ("OUTPUT", Rectangle<float> (542.0f, 240.0f, 80.0f, 14.0f), Justification::centredLeft, false);
+        g.drawText (tr ("OUTPUT", "SALIDA"), Rectangle<float> (542.0f, 240.0f, 80.0f, 14.0f), Justification::centredLeft, false);
 
         const String delta = (targetAuto && ! bypassed) ? theme::signed1 (deltaDb) + " dB" : String (CharPointer_UTF8 ("\xe2\x80\x94"));
         const auto fv = theme::bold (10.0f), fl = theme::regular (10.0f);
@@ -348,15 +372,15 @@ void UnityFlowEditor::paintPanel (Graphics& g)
         g.drawText (delta, Rectangle<float> (724.0f - dw - 2.0f, 240.0f, dw + 4.0f, 14.0f), Justification::centredRight, false);
         g.setFont (fl);
         g.setColour (theme::textMid);
-        g.drawText (String (CharPointer_UTF8 ("\xce\x94 vs input")), Rectangle<float> (600.0f, 240.0f, 124.0f - dw - 6.0f, 14.0f), Justification::centredRight, false);
+        g.drawText (tr ("\xce\x94 vs input", "\xce\x94 vs entrada"), Rectangle<float> (600.0f, 240.0f, 124.0f - dw - 6.0f, 14.0f), Justification::centredRight, false);
 
         const float pk = outPeakHold, rms = outRms;
         const float dyn = (pk > -140.0f && rms > -140.0f) ? pk - rms : 0.0f;
-        struct Cell { const char* label; String value; Colour c; const char* unit; };
+        struct Cell { String label; String value; Colour c; const char* unit; };
         auto dbv = [] (float v) { return v <= -140.0f ? String (CharPointer_UTF8 ("-\xe2\x88\x9e")) : theme::fmt1 (v); };
-        const Cell cells[3] = { { "PEAK", dbv (pk), theme::text, "dBFS" },
+        const Cell cells[3] = { { tr ("PEAK", "PICO"), dbv (pk), theme::text, "dBFS" },
                                 { "RMS", dbv (rms), theme::accentA, "dBFS" },
-                                { "DYN", theme::fmt1 (dyn), theme::text, "dB" } };
+                                { tr ("DYN", "DIN"), theme::fmt1 (dyn), theme::text, "dB" } };
         const float cw = (182.0f - 10.0f) / 3.0f;
         for (int i = 0; i < 3; ++i)
         {
@@ -381,24 +405,24 @@ void UnityFlowEditor::paintPanel (Graphics& g)
     {
         g.setFont (theme::caps (10.5f));
         g.setColour (theme::textDim);
-        g.drawText ("THRESHOLD", Rectangle<float> (158.0f, 416.0f, 90.0f, 14.0f), Justification::centredLeft, false);
+        g.drawText (tr ("THRESHOLD", "UMBRAL"), Rectangle<float> (158.0f, 416.0f, 90.0f, 14.0f), Justification::centredLeft, false);
         g.setFont (theme::bold (14.0f));
         g.setColour (theme::amber);
         g.drawText (theme::fmt1 (thresholdDb) + " dB", Rectangle<float> (158.0f, 433.0f, 76.0f, 18.0f), Justification::centredLeft, false);
         g.setFont (theme::regular (9.5f));
         g.setColour (theme::textMid);
-        const String sub = thrAuto ? ((noiseDb > -140.0f && noiseDb < thresholdDb - 3.0f) ? "Noise floor " + theme::fmt1 (noiseDb) + " dB"
-                                                                                        : String ("Ignores audio below this"))
-                                   : String ("Double-click knob for AUTO");
+        const String sub = thrAuto ? ((noiseDb > -140.0f && noiseDb < thresholdDb - 3.0f) ? tr ("Noise floor ", "Ruido de fondo ") + theme::fmt1 (noiseDb) + " dB"
+                                                                                        : tr ("Ignores audio below this", "Ignora el audio por debajo"))
+                                   : tr ("Double-click knob for AUTO", "Doble clic en la perilla: AUTO");
         g.drawText (sub, Rectangle<float> (158.0f, 454.0f, 128.0f, 13.0f), Justification::centredLeft, true);
     }
 
     // ---- analyze / reference
     {
         String title, value;
-        if (! targetAuto)      { title = "MANUAL"; value = "Fixed target"; }
-        else if (analyzing)    { title = "LISTENING"; value = String (CharPointer_UTF8 ("\xe2\x80\xa6")); }
-        else                   { title = "REFERENCE"; value = hasRef ? theme::fmt1 (refDb) + " RMS" : String (CharPointer_UTF8 ("\xe2\x80\x94")); }
+        if (! targetAuto)      { title = "MANUAL"; value = tr ("Fixed target", "Objetivo fijo"); }
+        else if (analyzing)    { title = tr ("LISTENING", "ESCUCHANDO"); value = String (CharPointer_UTF8 ("\xe2\x80\xa6")); }
+        else                   { title = tr ("REFERENCE", "REFERENCIA"); value = hasRef ? theme::fmt1 (refDb) + " RMS" : String (CharPointer_UTF8 ("\xe2\x80\x94")); }
         g.setFont (theme::caps (8.5f));
         g.setColour (theme::textDim);
         g.drawText (title, Rectangle<float> (662.0f, 427.0f, 66.0f, 12.0f), Justification::centredLeft, false);
@@ -428,8 +452,9 @@ void UnityFlowEditor::paintPanel (Graphics& g)
 
         g.setFont (theme::regular (10.5f, 0.04f));
         g.setColour (theme::textMid);
-        g.drawText (String (CharPointer_UTF8 ("Insert first in the chain  \xc2\xb7  Same level in, same level out")),
-                    band, Justification::centred, false);
+        g.drawText (tr ("Insert first in the chain  \xc2\xb7  Same level in, same level out",
+                        "Ins\xc3\xa9rtalo primero en la cadena  \xc2\xb7  Mismo nivel entra, mismo nivel sale"),
+                    Rectangle<float> (150.0f, 496.0f, 468.0f, 32.0f), Justification::centred, true);
 
         g.setFont (fb); g.setColour (theme::text);
         g.drawText ("PEACE AUDIO LABS", Rectangle<float> (560.0f, 496.0f, 240.0f, 32.0f), Justification::centredRight, false);
@@ -447,4 +472,124 @@ void UnityFlowEditor::paintPanelOver (Graphics& g)
     g.setColour (theme::accentA);
     g.drawText (targetAuto ? String (CharPointer_UTF8 ("AUTO \xc2\xb7 UNITY")) : String ("dBFS RMS"),
                 Rectangle<float> (350.0f, 362.0f, 120.0f, 13.0f), Justification::centred, false);
+}
+
+//==============================================================================
+void UnityFlowEditor::applyLanguage()
+{
+    gainTitleHit.setTooltip (tr ("Click to show applied gain, input or output level",
+                                 "Clic para ver ganancia aplicada, nivel de entrada o de salida"));
+    presetButton.setTooltip ("Presets");
+    bypassButton.setTooltip (tr ("Bypass", "Bypass (comparar con el original)"));
+    gearButton.setTooltip (tr ("Settings: language, tutorial", "Configuraci\xc3\xb3n: idioma, tutorial"));
+    targetPill.setTooltip (tr ("AUTO: the track keeps its own average level (Unity)",
+                               "AUTO: la pista mantiene su propio nivel promedio (Unity)"));
+    thresholdPill.setTooltip (tr ("AUTO: threshold follows the noise floor. Drag the knob for manual, double-click for AUTO",
+                                  "AUTO: el umbral sigue el ruido de fondo. Arrastra la perilla para manual, doble clic para AUTO"));
+    targetKnob.setTooltip (tr ("Drag for a manual target, double-click for AUTO",
+                               "Arrastra para un objetivo manual, doble clic para AUTO"));
+    thresholdKnob.setTooltip (tr ("Drag for a manual threshold, double-click for AUTO",
+                                  "Arrastra para un umbral manual, doble clic para AUTO"));
+    history.setSpanish (spanish);
+    analyzeButton.setSpanish (spanish);
+    tutorial.setSpanish (spanish);
+    panel.repaint();
+}
+
+void UnityFlowEditor::setSpanish (bool es, bool save)
+{
+    spanish = es;
+    if (save && settings != nullptr)
+        settings->setValue ("language", es ? "es" : "en");
+    applyLanguage();
+}
+
+void UnityFlowEditor::showSettingsMenu()
+{
+    PopupMenu menu;
+    menu.addSectionHeader (tr ("LANGUAGE", "IDIOMA"));
+    menu.addItem (1, "English", true, ! spanish);
+    menu.addItem (2, String (CharPointer_UTF8 ("Espa\xc3\xb1ol")), true, spanish);
+    menu.addSeparator();
+    menu.addItem (3, tr ("Show tutorial", "Ver tutorial"));
+
+    SafePointer<UnityFlowEditor> safe (this);
+    menu.showMenuAsync (PopupMenu::Options().withTargetComponent (&gearButton).withMinimumWidth (180),
+                        [safe] (int result)
+                        {
+                            if (safe == nullptr || result <= 0) return;
+                            if (result == 1 || result == 2) safe->setSpanish (result == 2);
+                            else if (result == 3)           safe->startTutorial();
+                        });
+}
+
+std::vector<TutorialOverlay::Step> UnityFlowEditor::tutorialSteps() const
+{
+    return {
+        { {},
+          { "Welcome to UnityFlow", "Bienvenido a UnityFlow" },
+          { "Automatic gain staging: UnityFlow listens to your track and keeps it at a steady level, note after note, while the overall level stays the same as the original (Unity). This quick tour shows what each control does.",
+            "Ganancia autom\xc3\xa1tica: UnityFlow escucha tu pista y la mantiene a un nivel parejo, nota tras nota, sin cambiar el nivel general del original (Unity). Este recorrido r\xc3\xa1pido te muestra para qu\xc3\xa9 sirve cada control." } },
+        { Rectangle<float> (306.0f, 13.0f, 150.0f, 30.0f),
+          { "Presets", "Presets" },
+          { "Choose the kind of track: vocals, drums, bass, guitars, strings... AUTO detects the sound by itself; a preset only sets how much it may correct.",
+            "Elige el tipo de pista: voces, bater\xc3\xad" "a, bajo, guitarras, cuerdas... El modo AUTO detecta el sonido solo; el preset solo define cu\xc3\xa1nto puede corregir." } },
+        { Rectangle<float> (464.0f, 13.0f, 30.0f, 30.0f),
+          { "Bypass", "Bypass" },
+          { "Turns the processing off so you can compare with the original sound.",
+            "Apaga el procesamiento para comparar con el sonido original." } },
+        { Rectangle<float> (500.0f, 14.0f, 158.0f, 28.0f),
+          { "Status light", "Luz de estado" },
+          { "Shows what the plug-in is doing: UNITY \xc2\xb7 AUTO (leveling), LEARNING (measuring the track), LOCKED (reference fixed), MANUAL TARGET or BYPASSED.",
+            "Indica qu\xc3\xa9 est\xc3\xa1 haciendo el plug-in: UNITY \xc2\xb7 AUTO (nivelando), APRENDIENDO (midiendo la pista), FIJADO (referencia fija), OBJETIVO MANUAL o EN BYPASS." } },
+        { Rectangle<float> (84.0f, 64.0f, 652.0f, 158.0f),
+          { "History", "Historial" },
+          { "The last seconds of your track. LEVEL shows input (grey) against output (mint) and the target line; GAIN shows how much UnityFlow is raising or lowering the volume.",
+            "Los \xc3\xbaltimos segundos de tu pista. NIVEL muestra la entrada (gris) contra la salida (menta) y la l\xc3\xadnea del objetivo; GANANCIA muestra cu\xc3\xa1nto sube o baja UnityFlow el volumen." } },
+        { Rectangle<float> (16.0f, 64.0f, 60.0f, 424.0f),
+          { "IN / OUT meters", "Medidores IN / OUT" },
+          { "Left: the level coming in. Right (OUT): the level coming out, already leveled. Thin bars are peaks, wide bars are RMS.",
+            "Izquierda: el nivel que entra. Derecha (OUT): el nivel que sale, ya nivelado. Las barras finas son picos y las anchas el RMS." } },
+        { rGain,
+          { "Applied gain", "Ganancia aplicada" },
+          { "How many dB UnityFlow is boosting (mint) or cutting (amber) right now. Click the title to switch between applied gain, input level and output level.",
+            "Cu\xc3\xa1ntos dB est\xc3\xa1 subiendo (menta) o bajando (\xc3\xa1mbar) UnityFlow en este momento. Haz clic en el t\xc3\xadtulo para cambiar entre ganancia aplicada, nivel de entrada y de salida." } },
+        { rTarget,
+          { "Target level", "Nivel objetivo" },
+          { "The level every note is brought to. In AUTO it is the average of your own track, so the mix balance stays the same. Drag the knob for a fixed MANUAL target; double-click it (or click the pill) to go back to AUTO.",
+            "El nivel al que se lleva cada nota. En AUTO es el promedio de tu propia pista, as\xc3\xad el balance de la mezcla no cambia. Arrastra la perilla para un objetivo MANUAL fijo; doble clic (o clic en la pastilla) para volver a AUTO." } },
+        { rThresh,
+          { "Threshold", "Umbral" },
+          { "Audio below this level (noise, breaths, room) is left alone and never raised. In AUTO it follows the noise floor; drag the small knob to set it by hand.",
+            "El audio por debajo de este nivel (ruido, respiraciones, sala) se deja tal cual y nunca se sube. En AUTO sigue el ruido de fondo; arrastra la perilla peque\xc3\xb1" "a para fijarlo a mano." } },
+        { rOutput,
+          { "Output", "Salida" },
+          { "Peak, RMS and dynamics of the result. \xce\x94 vs input shows the difference between output and input: close to 0 dB means same level in, same level out.",
+            "Pico, RMS y din\xc3\xa1mica del resultado. \xce\x94 vs entrada muestra la diferencia entre salida y entrada: cerca de 0 dB significa mismo nivel entra, mismo nivel sale." } },
+        { rAnalyze,
+          { "Analyze", "Analizar" },
+          { "Play the track and press ANALYZE: UnityFlow learns its level and locks it as the reference (LOCKED). Press RE-ANALYZE if the part changes a lot. Without it, the reference adapts by itself.",
+            "Reproduce la pista y pulsa ANALIZAR: UnityFlow aprende su nivel y lo fija como referencia (FIJADO). Pulsa RE-ANALIZAR si la parte cambia mucho. Sin analizar, la referencia se adapta sola." } },
+        { Rectangle<float> (626.0f, 500.0f, 24.0f, 24.0f),
+          { "Settings", "Configuraci\xc3\xb3n" },
+          { "Change the language (English / Espa\xc3\xb1ol) and replay this tour whenever you want.",
+            "Cambia el idioma (English / Espa\xc3\xb1ol) y vuelve a ver este recorrido cuando quieras." } },
+        { {},
+          { "Ready!", "\xc2\xa1Listo!" },
+          { "Tip: insert UnityFlow first in the chain, before compressors and EQ. Hover over any control to see a short hint.",
+            "Consejo: inserta UnityFlow primero en la cadena, antes de compresores y ecualizadores. Pasa el mouse sobre cualquier control para ver una ayuda corta." } },
+    };
+}
+
+void UnityFlowEditor::startTutorial()
+{
+    PopupMenu::dismissAllActiveMenus();
+    tutorial.start (tutorialSteps(), spanish);
+}
+
+void UnityFlowEditor::showTutorialStep (int step)
+{
+    if (step < 0) { tutorial.setVisible (false); return; }
+    tutorial.start (tutorialSteps(), spanish);
+    tutorial.goTo (step);
 }

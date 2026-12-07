@@ -20,25 +20,27 @@ struct PresetInfo
     const char* group;   // nullptr = no group (Default)
     int style;           // 0 AUTO (detects the sound), 3 drums
     float rangeDb;
+    const char* nameEs;  // Spanish display name (UTF-8)
+    const char* groupEs;
 };
 
 inline constexpr PresetInfo kPresets[] = {
     // style 0 = AUTO: the plug-in detects the kind of sound by itself (sustained, note by
     // note, pads) and levels it accordingly. Presets only set how far it may correct.
-    { "Default",        nullptr,              0, 10.0f },
-    { "Rap Vocal",      "VOCALS",             0, 12.0f },
-    { "Sung Vocal",     "VOCALS",             0, 10.0f },
-    { "Backing Vocals", "VOCALS",             0,  9.0f },
-    { "Kick",           "DRUMS & PERCUSSION", 3,  4.0f },
-    { "Snare",          "DRUMS & PERCUSSION", 3,  4.0f },
-    { "Hi-Hat",         "DRUMS & PERCUSSION", 3,  4.0f },
-    { "Percussion",     "DRUMS & PERCUSSION", 3,  4.0f },
-    { "Bass / 808",     "INSTRUMENTS",        0, 10.0f },
-    { "Pads",           "INSTRUMENTS",        0,  8.0f },
-    { "Rhythm Guitar",  "INSTRUMENTS",        0, 10.0f },
-    { "Lead Guitar",    "INSTRUMENTS",        0, 10.0f },
-    { "Plucks",         "INSTRUMENTS",        0, 12.0f },
-    { "Strings / Violin", "INSTRUMENTS",      0, 12.0f },   // added last: saved sessions keep their preset
+    { "Default",        nullptr,              0, 10.0f, "Est\xc3\xa1ndar", nullptr },
+    { "Rap Vocal",      "VOCALS",             0, 12.0f, "Voz de rap", "VOCES" },
+    { "Sung Vocal",     "VOCALS",             0, 10.0f, "Voz cantada", "VOCES" },
+    { "Backing Vocals", "VOCALS",             0,  9.0f, "Coros", "VOCES" },
+    { "Kick",           "DRUMS & PERCUSSION", 3,  4.0f, "Bombo", "BATER\xc3\x8d" "A Y PERCUSI\xc3\x93N" },
+    { "Snare",          "DRUMS & PERCUSSION", 3,  4.0f, "Caja", "BATER\xc3\x8d" "A Y PERCUSI\xc3\x93N" },
+    { "Hi-Hat",         "DRUMS & PERCUSSION", 3,  4.0f, "Hi-Hat", "BATER\xc3\x8d" "A Y PERCUSI\xc3\x93N" },
+    { "Percussion",     "DRUMS & PERCUSSION", 3,  4.0f, "Percusi\xc3\xb3n", "BATER\xc3\x8d" "A Y PERCUSI\xc3\x93N" },
+    { "Bass / 808",     "INSTRUMENTS",        0, 10.0f, "Bajo / 808", "INSTRUMENTOS" },
+    { "Pads",           "INSTRUMENTS",        0,  8.0f, "Pads", "INSTRUMENTOS" },
+    { "Rhythm Guitar",  "INSTRUMENTS",        0, 10.0f, "Guitarra r\xc3\xadtmica", "INSTRUMENTOS" },
+    { "Lead Guitar",    "INSTRUMENTS",        0, 10.0f, "Guitarra l\xc3\xad" "der", "INSTRUMENTOS" },
+    { "Plucks",         "INSTRUMENTS",        0, 12.0f, "Plucks", "INSTRUMENTOS" },
+    { "Strings / Violin", "INSTRUMENTS",      0, 12.0f, "Cuerdas / Viol\xc3\xadn", "INSTRUMENTOS" },   // added last: saved sessions keep their preset
 };
 inline constexpr int kNumPresets = (int) (sizeof (kPresets) / sizeof (kPresets[0]));
 

@@ -30,6 +30,9 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 | **THRESHOLD** | **AUTO**, por defecto: detecta el ruido de fondo y se coloca por encima. Por debajo de este nivel (silencios, respiraciones, ruido) el plugin no se mueve y no cuenta ese audio. Girar = manual, doble clic = AUTO. |
 | **ANALYZE** | Aprende el nivel de referencia de la pista (se detiene solo). |
 | **⏻ (Bypass)** | Bypass sin clics. |
+| **⚙ (Configuración)** | Idioma de la interfaz (**English / Español**, al principio sigue el idioma del sistema) y **Ver tutorial**. La elección se guarda para todo el equipo. |
+
+**Tutorial:** la primera vez que se abre el plugin en un equipo aparece un recorrido guiado que ilumina cada control y explica para qué sirve (Siguiente / Atrás / Saltar, o las flechas y Esc). Se puede volver a ver desde ⚙.
 
 **Automático e interno (sin botones):** velocidad de respuesta adaptativa y **Peak Guard** (las subidas nunca llevan picos por encima de −1 dBFS, con un limitador de seguridad a −0.3 dBFS).
 
@@ -41,10 +44,10 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 
 En **Releases** (columna derecha del repo) descarga el instalador de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS, y **auval** para el AU de Mac, antes de publicarse.
 
-### Windows — `UnityFlow-2.0.2-Windows-Installer.exe`
+### Windows — `UnityFlow-2.0.3-Windows-Installer.exe`
 Ábrelo y sigue el asistente. Copia `UnityFlow.vst3` en `C:\Program Files\Common Files\VST3\` y añade un desinstalador en *Configuración → Aplicaciones*. Si Windows muestra «Windows protegió su PC» (el instalador no tiene firma de pago), pulsa **Más información → Ejecutar de todas formas**.
 
-### macOS — `UnityFlow-2.0.2-macOS-Installer.pkg`
+### macOS — `UnityFlow-2.0.3-macOS-Installer.pkg`
 Ábrelo y sigue el asistente (Apple Silicon e Intel). Instala:
 - **VST3** → `/Library/Audio/Plug-Ins/VST3/`
 - **Audio Unit (AU)** → `/Library/Audio/Plug-Ins/Components/` (Logic Pro, GarageBand)

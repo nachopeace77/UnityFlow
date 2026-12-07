@@ -50,6 +50,13 @@ int main (int argc, char* argv[])
 
         std::unique_ptr<juce::AudioProcessorEditor> ed (proc->createEditorAndMakeActive());
         ed->setSize (820, 528);
+        if (auto* ue = dynamic_cast<UnityFlowEditor*> (ed.get()))
+        {
+            // UF_LANG=es|en (not saved), UF_TOUR=<step> shows that tutorial step, otherwise the tour is hidden
+            const auto lang = juce::SystemStats::getEnvironmentVariable ("UF_LANG", {});
+            if (lang.isNotEmpty()) ue->setSpanish (lang == "es", false);
+            ue->showTutorialStep (juce::SystemStats::getEnvironmentVariable ("UF_TOUR", "-1").getIntValue());
+        }
         feed (*proc, fs, 25.0, t, ph, rng, true);
 
         auto img = ed->createComponentSnapshot (ed->getLocalBounds(), true, 2.0f);

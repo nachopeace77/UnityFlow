@@ -19,7 +19,10 @@ public:
     {
         auto r = getLocalBounds().toFloat().reduced (0.5f);
         theme::drawPill (g, r, getToggleState(), accent, over || down);
-        g.setFont (theme::caps (px, 0.1f));
+        auto f = theme::caps (px, 0.1f);
+        for (float s = px; s > 6.0f && theme::textWidth (f, getButtonText()) > (float) getWidth() - 8.0f; s -= 0.5f)
+            f = theme::caps (s - 0.5f, 0.1f);                      // longer words (Spanish) always fit
+        g.setFont (f);
         g.setColour (getToggleState() ? accent.brighter (0.3f) : (over ? theme::text : theme::textDim));
         g.drawText (getButtonText(), getLocalBounds(), juce::Justification::centred, false);
     }
@@ -94,6 +97,36 @@ public:
         arc.lineTo (c.x, c.y - 0.5f);
         g.setColour (on ? theme::red.brighter (0.3f) : (over ? theme::text : theme::textDim));
         g.strokePath (arc, juce::PathStrokeType (1.8f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+    }
+};
+
+//==============================================================================
+/** Small settings (gear) button: language, tutorial. */
+class GearButton : public juce::Button
+{
+public:
+    GearButton() : juce::Button ("Settings") {}
+
+    void paintButton (juce::Graphics& g, bool over, bool down) override
+    {
+        using namespace juce;
+        const auto c = getLocalBounds().toFloat().getCentre();
+        const float ro = 7.2f, ri = 5.2f;
+        Path gear;
+        for (int i = 0; i < 16; ++i)
+        {
+            const float a0 = (float) i / 16.0f * MathConstants<float>::twoPi;
+            const float r = (i % 2 == 0) ? ro : ri;
+            const float a1 = a0 + MathConstants<float>::twoPi / 16.0f;
+            const auto p0 = theme::polar (c, r, a0), p1 = theme::polar (c, r, a1);
+            if (i == 0) gear.startNewSubPath (p0); else gear.lineTo (p0);
+            gear.lineTo (p1);
+        }
+        gear.closeSubPath();
+        gear.addEllipse (Rectangle<float> (5.0f, 5.0f).withCentre (c));
+        gear.setUsingNonZeroWinding (false);
+        g.setColour (over || down ? theme::accentA : theme::textMid);
+        g.fillPath (gear);
     }
 };
 
@@ -319,6 +352,14 @@ public:
         updateButtons();
     }
 
+    void setSpanish (bool spanish)
+    {
+        es = spanish;
+        levelBtn.setButtonText (es ? "NIVEL" : "LEVEL");
+        gainBtn.setButtonText (es ? "GANANCIA" : "GAIN");
+        repaint();
+    }
+
     void push (float in, float out, float gain, float tgt, float thr, bool thrManual)
     {
         inH[(size_t) pos] = in; outH[(size_t) pos] = out; gainH[(size_t) pos] = gain;
@@ -329,8 +370,8 @@ public:
 
     void resized() override
     {
-        levelBtn.setBounds (86, 8, 56, 22);
-        gainBtn.setBounds (146, 8, 56, 22);
+        levelBtn.setBounds (92, 8, 60, 22);
+        gainBtn.setBounds (156, 8, 72, 22);
     }
 
     void paint (juce::Graphics& g) override
@@ -339,7 +380,7 @@ public:
         theme::drawCard (g, getLocalBounds().toFloat());
         g.setFont (theme::caps (10.5f));
         g.setColour (theme::textDim);
-        g.drawText ("HISTORY", Rectangle<float> (14.0f, 12.0f, 80.0f, 14.0f), Justification::centredLeft, false);
+        g.drawText (es ? "HISTORIAL" : "HISTORY", Rectangle<float> (14.0f, 12.0f, 80.0f, 14.0f), Justification::centredLeft, false);
 
         const Rectangle<float> plot (14.0f, 34.0f, 594.0f, 112.0f);
         drawLegend (g);
@@ -452,11 +493,13 @@ private:
         std::vector<Item> items;
         if (! gainView)
         {
-            items = { { "INPUT", 0, Colour (0xb37c8696) }, { "OUTPUT", 0, theme::accentA }, { "TARGET", 1, Colours::white } };
-            if (showThr) items.push_back ({ "THRESHOLD", 2, theme::amber });
+            items = { { es ? "ENTRADA" : "INPUT", 0, Colour (0xb37c8696) }, { es ? "SALIDA" : "OUTPUT", 0, theme::accentA },
+                      { es ? "OBJETIVO" : "TARGET", 1, Colours::white } };
+            if (showThr) items.push_back ({ es ? "UMBRAL" : "THRESHOLD", 2, theme::amber });
         }
         else
-            items = { { "BOOST", 3, theme::accentA }, { "CUT", 3, theme::amber }, { "APPLIED GAIN", 0, theme::text } };
+            items = { { es ? "SUBE" : "BOOST", 3, theme::accentA }, { es ? "BAJA" : "CUT", 3, theme::amber },
+                      { es ? "GANANCIA APLICADA" : "APPLIED GAIN", 0, theme::text } };
 
         const auto f = theme::caps (10.0f, 0.1f);
         g.setFont (f);
@@ -496,7 +539,7 @@ private:
     std::array<float, N> inH {}, outH {}, gainH {};
     int pos = 0;
     float target = -150.f, threshold = -50.f;
-    bool showThr = false, gainView = false;
+    bool showThr = false, gainView = false, es = false;
     PillButton levelBtn { theme::accentA, 9.0f }, gainBtn { theme::accentA, 9.0f };
 };
 
@@ -506,6 +549,8 @@ class AnalyzeButton : public juce::Button
 {
 public:
     AnalyzeButton() : juce::Button ("Analyze") {}
+
+    void setSpanish (bool spanish) { if (es != spanish) { es = spanish; repaint(); } }
 
     void setState (bool analyzingNow, bool lockedNow, float progressNow)
     {
@@ -524,14 +569,14 @@ public:
         g.setColour (theme::button);
         g.fillRoundedRectangle (r, 6.0f);
 
-        String label ("ANALYZE");
+        String label (es ? "ANALIZAR" : "ANALYZE");
         Colour border = theme::accentA, txt = theme::accentA;
         if (! enabled)               { border = Colours::white.withAlpha (0.06f); txt = theme::textFaint; }
         else if (analyzing)
         {
             g.setColour (theme::accentA.withAlpha (0.33f));
             g.fillRoundedRectangle (r.withWidth (r.getWidth() * jlimit (0.02f, 1.0f, progress)), 6.0f);
-            label = "ANALYZING " + String ((int) std::round (progress * 100.0f)) + "%";
+            label = String (es ? "ANALIZANDO " : "ANALYZING ") + String ((int) std::round (progress * 100.0f)) + "%";
             txt = theme::text;
         }
         else if (locked)
@@ -540,17 +585,20 @@ public:
                                                theme::accentB.withAlpha (0.10f), r.getX(), r.getBottom(), false));
             g.fillRoundedRectangle (r, 6.0f);
             border = theme::accentB; txt = theme::accentB.brighter (0.3f);
-            label = "RE-ANALYZE";
+            label = es ? "RE-ANALIZAR" : "RE-ANALYZE";
         }
         if (enabled && (over || down)) border = border.brighter (0.3f);
         g.setColour (border);
         g.drawRoundedRectangle (r.reduced (0.5f), 6.0f, 1.0f);
-        g.setFont (theme::caps (10.5f, 0.12f));
+        auto f = theme::caps (10.5f, 0.12f);
+        for (float s = 10.5f; s > 7.0f && theme::textWidth (f, label) > (float) getWidth() - 12.0f; s -= 0.5f)
+            f = theme::caps (s - 0.5f, 0.12f);
+        g.setFont (f);
         g.setColour (txt);
         g.drawText (label, getLocalBounds(), Justification::centred, false);
     }
 
 private:
-    bool analyzing = false, locked = false;
+    bool analyzing = false, locked = false, es = false;
     float progress = 0.0f;
 };
