@@ -30,7 +30,7 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
 
     for (auto* c : std::initializer_list<Component*> { &presetButton, &bypassButton, &history, &meterIn, &meterOut,
                                                        &targetKnob, &thresholdKnob, &targetPill, &thresholdPill,
-                                                       &analyzeButton, &gainTitleHit, &gearButton })
+                                                       &analyzeButton, &gainTitleHit, &gearButton, &updateHit })
         panel.addAndMakeVisible (c);
     addChildComponent (tutorial);              // above the panel and everything it paints
 
@@ -46,6 +46,7 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
     analyzeButton.setBounds (542, 422, 110, 48);
     gainTitleHit.setBounds (96, 240, 182, 22);
     gearButton.setBounds (626, 500, 24, 24);
+    updateHit.setBounds (150, 498, 468, 28);
     tutorial.setBounds (0, 0, theme::baseWidth, theme::baseHeight);
 
     gainTitleHit.setAlpha (0.0f);
@@ -55,6 +56,10 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
     presetButton.onClick = [this] { showPresetMenu(); };
     gearButton.onClick = [this] { showSettingsMenu(); };
     gearButton.setMouseCursor (MouseCursor::PointingHandCursor);
+    updateHit.setAlpha (0.0f);
+    updateHit.setVisible (false);
+    updateHit.setMouseCursor (MouseCursor::PointingHandCursor);
+    updateHit.onClick = [this] { URL (updInfo.url.isNotEmpty() ? updInfo.url : String (updates::releasesPage)).launchInDefaultBrowser(); };
 
     targetPill.setClickingTogglesState (true);
     thresholdPill.setClickingTogglesState (true);
@@ -107,6 +112,7 @@ UnityFlowEditor::UnityFlowEditor (UnityFlowProcessor& p)
 UnityFlowEditor::~UnityFlowEditor()
 {
     stopTimer();
+    updateChecker.stop();                         // background check ends before anything else goes
     PopupMenu::dismissAllActiveMenus();
     tutorial.onFinished = nullptr;
     if (settings != nullptr) settings->saveIfNeeded();
@@ -212,6 +218,15 @@ void UnityFlowEditor::timerCallback()
     analyzeButton.setState (analyzing, locked, progress);
     presetButton.setPresetName (tr (kPresets[currentPreset()].name, kPresets[currentPreset()].nameEs));
 
+    // the online check starts 2 s after the window opens (a quick open/close never touches the network)
+    if (! updCheckStarted && ++ticksOpen > 60)
+    {
+        updCheckStarted = true;
+       #if ! UF_SNAPSHOT
+        startUpdateCheck (false);
+       #endif
+    }
+
     pulse += 0.18f;
     if (pulse > MathConstants<float>::twoPi) pulse -= MathConstants<float>::twoPi;
 
@@ -221,6 +236,8 @@ void UnityFlowEditor::timerCallback()
     panel.repaint (rOutput.toNearestInt());
     panel.repaint (rThresh.toNearestInt());
     panel.repaint (rAnalyze.toNearestInt());
+    if (updState == UpdState::available)
+        panel.repaint (150, 496, 470, 32);
 }
 
 void UnityFlowEditor::paintPanel (Graphics& g)
@@ -450,11 +467,32 @@ void UnityFlowEditor::paintPanel (Graphics& g)
         g.setFont (fr); g.setColour (theme::textMid);
         g.drawText ("v" + String (JucePlugin_VersionString), Rectangle<float> (x, 496.0f, 60.0f, 32.0f), Justification::centredLeft, false);
 
-        g.setFont (theme::regular (10.5f, 0.04f));
-        g.setColour (theme::textMid);
-        g.drawText (tr ("Insert first in the chain  \xc2\xb7  Same level in, same level out",
-                        "Ins\xc3\xa9rtalo primero en la cadena  \xc2\xb7  Mismo nivel entra, mismo nivel sale"),
-                    Rectangle<float> (150.0f, 496.0f, 468.0f, 32.0f), Justification::centred, true);
+        if (updState == UpdState::available)
+        {
+            const String msg = tr ("New version ", "Nueva versi\xc3\xb3n ") + updInfo.latest + tr (" available  \xc2\xb7  ", " disponible  \xc2\xb7  ");
+            const String link = tr ("Download", "Descargar");
+            const auto fm = theme::medium (11.0f, 0.04f), fl2 = theme::bold (11.0f, 0.04f);
+            const float wm = theme::textWidth (fm, msg), wl = theme::textWidth (fl2, link);
+            float ux = 384.0f - (wm + wl + 16.0f) * 0.5f;
+            g.setColour (theme::accentA.withAlpha (0.25f + 0.25f * (0.5f + 0.5f * std::sin (pulse))));
+            g.fillEllipse (Rectangle<float> (12.0f, 12.0f).withCentre ({ ux + 4.0f, 512.0f }));
+            g.setColour (theme::accentA);
+            g.fillEllipse (Rectangle<float> (6.0f, 6.0f).withCentre ({ ux + 4.0f, 512.0f }));
+            ux += 16.0f;
+            g.setFont (fm); g.setColour (theme::text);
+            g.drawText (msg, Rectangle<float> (ux, 496.0f, wm + 2.0f, 32.0f), Justification::centredLeft, false);
+            g.setFont (fl2); g.setColour (theme::accentA);
+            g.drawText (link, Rectangle<float> (ux + wm, 496.0f, wl + 2.0f, 32.0f), Justification::centredLeft, false);
+            g.fillRect (ux + wm, 519.0f, wl, 1.0f);
+        }
+        else
+        {
+            g.setFont (theme::regular (10.5f, 0.04f));
+            g.setColour (theme::textMid);
+            g.drawText (tr ("Insert first in the chain  \xc2\xb7  Same level in, same level out",
+                            "Ins\xc3\xa9rtalo primero en la cadena  \xc2\xb7  Mismo nivel entra, mismo nivel sale"),
+                        Rectangle<float> (150.0f, 496.0f, 468.0f, 32.0f), Justification::centred, true);
+        }
 
         g.setFont (fb); g.setColour (theme::text);
         g.drawText ("PEACE AUDIO LABS", Rectangle<float> (560.0f, 496.0f, 240.0f, 32.0f), Justification::centredRight, false);
@@ -481,7 +519,9 @@ void UnityFlowEditor::applyLanguage()
                                  "Clic para ver ganancia aplicada, nivel de entrada o de salida"));
     presetButton.setTooltip ("Presets");
     bypassButton.setTooltip (tr ("Bypass", "Bypass (comparar con el original)"));
-    gearButton.setTooltip (tr ("Settings: language, tutorial", "Configuraci\xc3\xb3n: idioma, tutorial"));
+    gearButton.setTooltip (tr ("Settings: language, updates, tutorial", "Configuraci\xc3\xb3n: idioma, actualizaciones, tutorial"));
+    updateHit.setTooltip (tr ("Downloads the installer. Close your DAW before installing.",
+                              "Descarga el instalador. Cierra tu DAW antes de instalar."));
     targetPill.setTooltip (tr ("AUTO: the track keeps its own average level (Unity)",
                                "AUTO: la pista mantiene su propio nivel promedio (Unity)"));
     thresholdPill.setTooltip (tr ("AUTO: threshold follows the noise floor. Drag the knob for manual, double-click for AUTO",
@@ -510,6 +550,13 @@ void UnityFlowEditor::showSettingsMenu()
     menu.addSectionHeader (tr ("LANGUAGE", "IDIOMA"));
     menu.addItem (1, "English", true, ! spanish);
     menu.addItem (2, String (CharPointer_UTF8 ("Espa\xc3\xb1ol")), true, spanish);
+    menu.addSectionHeader (tr ("UPDATES", "ACTUALIZACIONES"));
+    menu.addItem (10, updateStatusText(), false, false);
+    if (updState == UpdState::available)
+        menu.addItem (11, tr ("Download version ", "Descargar versi\xc3\xb3n ") + updInfo.latest);
+    menu.addItem (12, tr ("Check now", "Buscar ahora"), updState != UpdState::checking);
+    menu.addItem (13, tr ("Check automatically", "Buscar autom\xc3\xa1ticamente"), true,
+                  settings != nullptr && settings->getBoolValue ("checkUpdates", true));
     menu.addSeparator();
     menu.addItem (3, tr ("Show tutorial", "Ver tutorial"));
 
@@ -520,7 +567,78 @@ void UnityFlowEditor::showSettingsMenu()
                             if (safe == nullptr || result <= 0) return;
                             if (result == 1 || result == 2) safe->setSpanish (result == 2);
                             else if (result == 3)           safe->startTutorial();
+                            else if (result == 11)          safe->updateHit.triggerClick();
+                            else if (result == 12)          safe->startUpdateCheck (true);
+                            else if (result == 13 && safe->settings != nullptr)
+                            {
+                                const bool on = ! safe->settings->getBoolValue ("checkUpdates", true);
+                                safe->settings->setValue ("checkUpdates", on);
+                                if (on) safe->startUpdateCheck (true);
+                                else  { safe->updState = UpdState::off; safe->updateHit.setVisible (false); safe->panel.repaint(); }
+                            }
                         });
+}
+
+//==============================================================================
+void UnityFlowEditor::startUpdateCheck (bool userRequested)
+{
+    if (settings == nullptr) return;
+    const bool autoOn = settings->getBoolValue ("checkUpdates", true);
+
+    if (! userRequested)
+    {
+        if (! autoOn) { updState = UpdState::off; return; }
+
+        // at most one online check every 12 hours; otherwise reuse the last answer
+        const auto last = settings->getValue ("lastCheckMs").getLargeIntValue();
+        const auto cached = settings->getValue ("latestVersion");
+        if (cached.isNotEmpty() && Time::currentTimeMillis() - last < (int64) 12 * 3600 * 1000)
+        {
+            updates::Info info;
+            info.ok = true;
+            info.latest = cached;
+            info.url = settings->getValue ("latestUrl", updates::releasesPage);
+            info.newer = updates::compareVersions (cached, JucePlugin_VersionString) > 0;
+            applyUpdateInfo (info, true);
+            return;
+        }
+    }
+
+    updState = UpdState::checking;
+    SafePointer<UnityFlowEditor> safe (this);
+    updateChecker.check ([safe] (updates::Info info)
+    {
+        if (safe != nullptr)
+            safe->applyUpdateInfo (info, false);
+    });
+}
+
+void UnityFlowEditor::applyUpdateInfo (const updates::Info& info, bool fromCache)
+{
+    if (info.ok && ! fromCache && settings != nullptr)
+    {
+        settings->setValue ("latestVersion", info.latest);
+        settings->setValue ("latestUrl", info.url);
+        settings->setValue ("lastCheckMs", String (Time::currentTimeMillis()));
+    }
+    updInfo = info;
+    updState = ! info.ok ? UpdState::failed : (info.newer ? UpdState::available : UpdState::upToDate);
+    updateHit.setVisible (updState == UpdState::available);
+    panel.repaint (0, 496, theme::baseWidth, 32);
+}
+
+String UnityFlowEditor::updateStatusText() const
+{
+    switch (updState)
+    {
+        case UpdState::off:       return tr ("Automatic check is off", "B\xc3\xbasqueda autom\xc3\xa1tica desactivada");
+        case UpdState::checking:  return tr ("Checking for updates...", "Buscando actualizaciones...");
+        case UpdState::failed:    return tr ("Could not check (offline?)", "No se pudo comprobar (\xc2\xbfsin internet?)");
+        case UpdState::upToDate:  return tr ("Up to date (version ", "Al d\xc3\xad" "a (versi\xc3\xb3n ") + String (JucePlugin_VersionString) + ")";
+        case UpdState::available: return tr ("New version ", "Nueva versi\xc3\xb3n ") + updInfo.latest + tr (" available", " disponible");
+        case UpdState::idle:      break;
+    }
+    return tr ("Version ", "Versi\xc3\xb3n ") + String (JucePlugin_VersionString);
 }
 
 std::vector<TutorialOverlay::Step> UnityFlowEditor::tutorialSteps() const
@@ -572,8 +690,8 @@ std::vector<TutorialOverlay::Step> UnityFlowEditor::tutorialSteps() const
             "Reproduce la pista y pulsa ANALIZAR: UnityFlow aprende su nivel y lo fija como referencia (FIJADO). Pulsa RE-ANALIZAR si la parte cambia mucho. Sin analizar, la referencia se adapta sola." } },
         { Rectangle<float> (626.0f, 500.0f, 24.0f, 24.0f),
           { "Settings", "Configuraci\xc3\xb3n" },
-          { "Change the language (English / Espa\xc3\xb1ol) and replay this tour whenever you want.",
-            "Cambia el idioma (English / Espa\xc3\xb1ol) y vuelve a ver este recorrido cuando quieras." } },
+          { "Change the language (English / Espa\xc3\xb1ol), choose whether UnityFlow checks for updates, and replay this tour whenever you want. When a new version is out, a notice with a Download link appears in this bar.",
+            "Cambia el idioma (English / Espa\xc3\xb1ol), elige si UnityFlow busca actualizaciones y vuelve a ver este recorrido cuando quieras. Cuando salga una versi\xc3\xb3n nueva, en esta barra aparecer\xc3\xa1 un aviso con el enlace Descargar." } },
         { {},
           { "Ready!", "\xc2\xa1Listo!" },
           { "Tip: insert UnityFlow first in the chain, before compressors and EQ. Hover over any control to see a short hint.",

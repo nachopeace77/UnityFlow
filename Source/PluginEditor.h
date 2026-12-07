@@ -5,6 +5,7 @@
 #include "gui/Theme.h"
 #include "gui/Widgets.h"
 #include "gui/Tutorial.h"
+#include "gui/UpdateChecker.h"
 
 class UnityLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -53,6 +54,12 @@ public:
     void setSpanish (bool spanish, bool save = true);
     /** Snapshot / test hook: -1 hides the tour without marking it as seen. */
     void showTutorialStep (int step);
+    /** Snapshot hook: shows the "new version" notice without going online. */
+    void showUpdateNoticeForSnapshot (const juce::String& version)
+    {
+        updates::Info i; i.ok = true; i.newer = true; i.latest = version;
+        applyUpdateInfo (i, true);
+    }
 
 private:
     juce::String tr (const char* en, const char* es) const { return juce::String (juce::CharPointer_UTF8 (spanish ? es : en)); }
@@ -60,6 +67,9 @@ private:
     void showSettingsMenu();
     void startTutorial();
     std::vector<TutorialOverlay::Step> tutorialSteps() const;
+    void startUpdateCheck (bool userRequested);
+    void applyUpdateInfo (const updates::Info& info, bool fromCache);
+    juce::String updateStatusText() const;
     void timerCallback() override;
     void paintPanel (juce::Graphics&);
     void paintPanelOver (juce::Graphics&);
@@ -95,6 +105,7 @@ private:
     std::unique_ptr<juce::PropertiesFile> settings;
     bool spanish = false;
     juce::TooltipWindow tooltips { this, 700 };
+    juce::TextButton updateHit;                 // invisible click area over the footer notice
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> bypassAtt, targetAutoAtt, thrAutoAtt;
 
@@ -105,6 +116,14 @@ private:
     float targetDb = -150.f, thresholdDb = -50.f, noiseDb = -150.f, refDb = -150.f, deltaDb = 0.f, progress = 0.f;
     bool analyzing = false, locked = false, hasRef = false, bypassed = false, targetAuto = true, thrAuto = true;
     float pulse = 0.f;
+
+    // update notice
+    enum class UpdState { idle, off, checking, failed, upToDate, available };
+    UpdState updState = UpdState::idle;
+    updates::Info updInfo;
+    int ticksOpen = 0;
+    bool updCheckStarted = false;
+    updates::Checker updateChecker;   // last member: its thread stops first when the editor closes
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UnityFlowEditor)
 };
