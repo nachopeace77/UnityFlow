@@ -56,6 +56,8 @@ int main (int argc, char* argv[])
             const auto lang = juce::SystemStats::getEnvironmentVariable ("UF_LANG", {});
             if (lang.isNotEmpty()) ue->setSpanish (lang == "es", false);
             ue->showTutorialStep (juce::SystemStats::getEnvironmentVariable ("UF_TOUR", "-1").getIntValue());
+            const auto upd = juce::SystemStats::getEnvironmentVariable ("UF_UPDATE", {});   // e.g. 2.0.4: show the notice
+            if (upd.isNotEmpty()) ue->showUpdateNoticeForSnapshot (upd);
         }
         feed (*proc, fs, 25.0, t, ph, rng, true);
 
