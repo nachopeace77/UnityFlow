@@ -79,11 +79,10 @@ jobs:
             os: windows-latest
             cmake_args: -A x64
             zip: UnityFlow-Windows-VST3.zip
-          # macOS paused until the Windows build is approved (uncomment to build the Mac installer again)
-          # - name: macOS
-          #   os: macos-latest
-          #   cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
-          #   zip: UnityFlow-macOS-VST3-AU.zip
+          - name: macOS
+            os: macos-latest
+            cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
+            zip: UnityFlow-macOS-VST3-AU.zip
 
     steps:
       - uses: actions/checkout@v4
