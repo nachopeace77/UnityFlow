@@ -12,6 +12,11 @@
 //  * Auto threshold from the measured noise floor: silence, breaths and noise
 //    never move the gain (and never count in the averages).
 //  * Adaptive response, slew-limited musical gain moves.
+//  * Decay guard: while a sound dies away (notes' tails, reverbs, phrase ends) the gain
+//    is never raised, so fades stay natural and nothing "pumps" up at the end of notes.
+//  * AUTO style: while analysing, it recognises drums, bass/808 or melodic sounds and
+//    voices (low-end share and how fast notes drop after their attack) and picks the
+//    response that sounds natural for them.
 //  * Peak guard: boosts are reduced so peaks stay under -1 dBFS; a 1.5 ms
 //    look-ahead safety limiter at -0.3 dBFS catches anything left.
 //  * Click-free bypass with constant latency.
@@ -31,7 +36,7 @@ struct Settings
     float targetDb   = -18.0f; // manual target (dBFS RMS, AES17)
     bool  thrAuto    = true;
     float thrDb      = -50.0f; // manual threshold
-    int   style      = 1;      // 0 fast, 1 medium, 2 slow, 3 gentle
+    int   style      = 1;      // 0 fast, 1 medium, 2 slow, 3 gentle, 4 AUTO (detects the sound)
     float rangeDb    = 10.0f;  // max correction +/-
     bool  bypass     = false;
 };
@@ -55,6 +60,7 @@ struct Readings
     std::atomic<float> deltaDb { 0.f };              // long-term output - input (auto target)
     std::atomic<bool>  gated { true };
     std::atomic<int>   responseIndex { 1 };          // 0 fast .. 3 gentle (effective)
+    std::atomic<int>   autoClass { -1 };             // AUTO: -1 listening, 0 melodic/voice, 1 bass/808, 2 drums
 
     Readings()
     {
@@ -92,6 +98,7 @@ public:
         limRelease = 1.0 - std::exp (-1.0 / (0.08 * fs));
         gainSmooth = 1.0 - std::exp (-1.0 / (0.005 * fs));
         wetCoef = 1.0 - std::exp (-1.0 / (0.03 * fs));
+        lowCoef = 1.0 - std::exp (-2.0 * 3.14159265358979 * 150.0 / fs);
 
         reset();
     }
@@ -125,6 +132,9 @@ public:
         limGain = 1.0;
         wet = lastSettings.bypass ? 0.0 : 1.0;
         gatedNow = true;
+        recentMax = -150.0; sinceEntry = 0;
+        lowState = accMono = accLow = 0.0;
+        resetFeatures();
     }
 
     // ------------------------------------------------------------- UI commands
@@ -141,6 +151,10 @@ public:
         cmdRestore.store (true);
     }
 
+    /** Restore the kind of sound AUTO detected (from the session). Thread-safe. */
+    void restoreClass (int cls) noexcept { pendingClass.store (cls); cmdClass.store (true); }
+    int getAutoClass() const noexcept { return autoClassNow; }
+
     Readings readings;
 
     // ---------------------------------------------------------------- process
@@ -152,7 +166,7 @@ public:
             return;
 
         handleCommands();
-        setupStyle (s.style);
+        setupStyle (s.style == 4 ? kClassStyle[(size_t) std::max (0, autoClassNow)] : s.style);
 
         const float ceilLin = 0.96605f;            // -0.3 dBFS
         const double wetTarget = s.bypass ? 0.0 : 1.0;
@@ -161,6 +175,11 @@ public:
         {
             // ---------------- input analysis
             float x[2] = { ch[0][i], numCh > 1 ? ch[1][i] : ch[0][i] };
+            {
+                const double mono = 0.5 * ((double) x[0] + (double) x[1]);
+                lowState += lowCoef * (mono - lowState);                 // 150 Hz low band
+                accMono += mono * mono; accLow += lowState * lowState;
+            }
             for (int c = 0; c < numCh; ++c)
             {
                 accIn[(size_t) c] += (double) x[c] * x[c];
@@ -298,6 +317,18 @@ private:
         gatedNow = ! active;
         readings.gated.store (gatedNow);
 
+        // ---- AUTO: what kind of sound is this? (while learning, or until known)
+        {
+            const double pM = accMono / subLen, pL = accLow / subLen;
+            accMono = accLow = 0.0;
+            if (analyzing || autoClassNow < 0)
+            {
+                collectFeatures (pM, pL, active);
+                if (! analyzing && autoClassNow < 0 && featN >= 800.0)
+                    decideClass();                                   // never analysed: decide after 8 s of sound
+            }
+        }
+
         // ---- reference learning
         if (analyzing)
         {
@@ -322,6 +353,7 @@ private:
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
                     hasRef = true; locked = true; analyzing = false;
+                    decideClass();
                     pinLT = poutLT = trimN = pinD = poutD = dCount = 0.0;   // unity loop learns from the leveled part only
                     progressShown = 1.0f;
                 }
@@ -368,10 +400,22 @@ private:
         if (styleIndex == 1) respIdx = adapt < 0.8 ? 0 : (adapt > 1.15 ? 2 : 1);
         readings.responseIndex.store (respIdx);
 
+        // detector: frozen during silences (it must not "forget" the level and read the next
+        // entry as quiet), and re-seeded from the real level once a new entry has been heard
+        sinceEntry = active ? std::min (sinceEntry + 1, 1000) : 0;
         const double detA = 1.0 - std::exp (-0.01 / (detTau * adapt));
         if (detPow <= 0.0) detPow = p300;
-        detPow += detA * (p300 - detPow);
+        if (sinceEntry == kEntryBlocks && p300 > detPow) detPow = p300;
+        if (active) detPow += detA * (p300 - detPow);
         const double detDb = powToDb (detPow);
+
+        // ---- decay guard: while a sound is dying away (its level is well under what it just
+        //      was), the gain is held: tails, reverbs and phrase ends keep their natural fade
+        //      and nothing pumps up. A part that STAYS quieter is raised once the recent
+        //      maximum (falling 3 dB/s) has come down to it.
+        recentMax = std::max (active ? (double) levelDb : -150.0, recentMax - kGuardRelease * 0.01);
+        const bool decaying = active && levelDb < recentMax - kGuardDrop;
+        const bool entering = active && sinceEntry < kEntryBlocks;   // the 300 ms RMS is still filling
 
         // ---- desired correction (held while gated)
         if (active && haveTarget)
@@ -379,7 +423,9 @@ private:
             double g = target - detDb;
             const double db = styleIndex == 3 ? 0.75 : 0.25;  // soft dead band (gentle keeps a wide one)
             g = std::abs (g) < db ? 0.0 : g - std::copysign (db, g);
-            gStar = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
+            g = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
+            if ((decaying || entering) && g > gRide) g = gRide; // fading or just entering: hold, never raise
+            gStar = g;
         }
         else if (! haveTarget)
             gStar = 0.0;
@@ -480,8 +526,14 @@ private:
             analyzing = false;
             progressShown = 0.0f;
         }
+        if (cmdClass.exchange (false))
+        {
+            autoClassNow = std::clamp (pendingClass.load(), -1, 2);
+            readings.autoClass.store (autoClassNow);
+        }
         if (cmdAnalyze.exchange (false))
         {
+            resetFeatures();
             analyzing = true;
             locked = false;
             anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0;
@@ -503,6 +555,73 @@ private:
         static constexpr double gain[] { 0.06, 0.10, 0.35, 1.0 };
         static constexpr double slew[] { 45.0, 35.0, 20.0, 4.0 };
         detTau = det[style]; gainTau = gain[style]; slewDbPerSec = slew[style];
+    }
+
+    // --------------------------------------------------- AUTO: sound features
+    void resetFeatures()
+    {
+        featN = featAll = featLow = 0.0;
+        s3Ring.fill (0.0); monoRing.fill (0.0);
+        featBlk = 0; lastOnset = -100; nPending = 0; nDrops = 0;
+    }
+
+    void collectFeatures (double pM, double pL, bool active)
+    {
+        const long long k = featBlk++;
+        auto at = [] (long long i) { return (size_t) (i & 31); };
+        monoRing[at (k)] = pM;
+        const double s3 = pM + monoRing[at (k - 1)] + monoRing[at (k - 2)];   // 30 ms
+        s3Ring[at (k)] = s3;
+        if (active) { featN += 1.0; featAll += pM; featLow += pL; }
+
+        // attacks: the last 30 ms are 6 dB over the quietest 30 ms just before
+        if (active && k >= 10 && k - lastOnset >= 6 && nPending < (int) pending.size())
+        {
+            double prevMin = 1e30;
+            for (int j = 3; j <= 8; ++j) prevMin = std::min (prevMin, s3Ring[at (k - j)]);
+            if (s3 > 4.0 * prevMin && s3 > 1e-10) { pending[(size_t) nPending++] = k; lastOnset = k; }
+        }
+        // how far each note has dropped 180 ms after its attack (only while the track is still
+        // sounding: a syllable that ends in a pause is not a drum hit)
+        for (int i = 0; i < nPending; )
+        {
+            if (k - pending[(size_t) i] >= 20 && ! active)
+                pending[(size_t) i] = pending[(size_t) --nPending];
+            else if (k - pending[(size_t) i] >= 20)
+            {
+                const double a = s3Ring[at (pending[(size_t) i] + 2)], b = s3Ring[at (k)];
+                const double m = s3Ring[at (pending[(size_t) i] + 11)];          // 90 ms after the attack
+                // a drum hit falls steadily: count the 180 ms drop only if it is already falling at 90 ms
+                // (a syllable rising again into its next vowel is not a hit)
+                const double d180 = 10.0 * std::log10 ((a + 1e-20) / (b + 1e-20));
+                const double d90  = 10.0 * std::log10 ((a + 1e-20) / (m + 1e-20));
+                drops[(size_t) (nDrops % (int) drops.size())] = d90 >= 2.0 ? d180 : std::min (d180, d90);
+                ++nDrops;
+                pending[(size_t) i] = pending[(size_t) --nPending];
+            }
+            else ++i;
+        }
+    }
+
+    void decideClass()
+    {
+        if (featN < 200.0) return;                                   // not enough sound yet
+        const double low = featLow / std::max (featAll, 1e-20);
+        double drop = 0.0;
+        const int n = std::min (nDrops, (int) drops.size());
+        if (n > 0)
+        {
+            std::array<double, 64> tmp {};
+            std::copy (drops.begin(), drops.begin() + n, tmp.begin());
+            std::nth_element (tmp.begin(), tmp.begin() + n / 2, tmp.begin() + n);
+            drop = tmp[(size_t) (n / 2)];
+        }
+        lastDrop = drop; lastLow = low;
+        int cls = 0;                                                 // melodic sounds, voices
+        if (low >= 0.75)                 cls = 1;                    // sub, 808, bass: mostly lows
+        else if (n >= 5 && drop >= 10.0) cls = 2;                    // drums: hits that die at once
+        autoClassNow = cls;
+        readings.autoClass.store (cls);
     }
 
     // --------------------------------------------------- limiter window min (O(1))
@@ -573,6 +692,26 @@ private:
 
     // ride
     int styleIndex = -1;
+    // decay guard
+    static constexpr double kGuardRelease = 3.0, kGuardDrop = 3.0;   // dB/s, dB
+    double recentMax = -150.0;
+    static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
+    int sinceEntry = 0;
+    // AUTO: melodic -> medium, bass/808 -> slow, drums -> gentle
+    static constexpr std::array<int, 3> kClassStyle { 1, 2, 3 };
+    int autoClassNow = -1;
+    std::atomic<int> pendingClass { -1 };
+    std::atomic<bool> cmdClass { false };
+    double lowCoef = 0.02, lowState = 0.0, accMono = 0.0, accLow = 0.0;
+    double featN = 0.0, featAll = 0.0, featLow = 0.0;
+    std::array<double, 32> s3Ring {}, monoRing {};
+    std::array<long long, 16> pending {};
+    std::array<double, 64> drops {};
+    long long featBlk = 0, lastOnset = -100;
+    int nPending = 0, nDrops = 0;
+public:
+    double lastDrop = 0.0, lastLow = 0.0;                            // test read-out
+private:
     double detTau = 0.8, gainTau = 0.6, slewDbPerSec = 12.0;
     double detPow = 0.0, varMean = -30.0, varVar = 9.0;
     double gStar = 0.0, gRide = 0.0, gBlock = 0.0, gSample = 0.0;
