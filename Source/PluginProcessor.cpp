@@ -91,6 +91,7 @@ void UnityFlowProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("refLocked", locked, nullptr);
     state.setProperty ("refDb", (double) r.referenceDb.load(), nullptr);
     state.setProperty ("refWeight", (double) engine.getReferenceWeight(), nullptr);
+    state.setProperty ("autoClass", engine.getAutoClass(), nullptr);
 
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
@@ -111,6 +112,10 @@ void UnityFlowProcessor::setStateInformation (const void* data, int sizeInBytes)
             // A session saved with a learned reference keeps it: no new analysis.
             if (locked && refDb > -140.0f)
                 engine.restoreReference (refDb, true, weight);
+            // ... and the kind of sound AUTO detected (drums, bass, melodic)
+            const int cls = (int) tree.getProperty ("autoClass", -1);
+            if (cls >= 0)
+                engine.restoreClass (cls);
         }
     }
 }

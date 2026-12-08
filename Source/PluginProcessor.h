@@ -18,14 +18,14 @@ struct PresetInfo
 {
     const char* name;
     const char* group;   // nullptr = no group (Default)
-    int style;           // 0 fast, 1 medium, 2 slow, 3 gentle
+    int style;           // 0 fast, 1 medium, 2 slow, 3 gentle, 4 AUTO (detects the sound)
     float rangeDb;
     const char* nameEs;  // Spanish display name (UTF-8)
     const char* groupEs;
 };
 
 inline constexpr PresetInfo kPresets[] = {
-    { "Default",        nullptr,              1, 10.0f, "Est\xc3\xa1ndar", nullptr },
+    { "Auto",           nullptr,              4, 10.0f, "Auto", nullptr },   // detects drums / bass / melodic by itself
     { "Rap Vocal",      "VOCALS",             0, 12.0f, "Voz de rap", "VOCES" },
     { "Sung Vocal",     "VOCALS",             1, 10.0f, "Voz cantada", "VOCES" },
     { "Backing Vocals", "VOCALS",             2,  9.0f, "Coros", "VOCES" },

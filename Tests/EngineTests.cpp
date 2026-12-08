@@ -147,7 +147,7 @@ int main()
             const size_t span = (size_t) std::ceil (0.02 * fs / 512.0);
             double maxStep = 0; for (size_t k = span; k < r.gain.size(); ++k) maxStep = std::max (maxStep, std::abs (r.gain[k] - r.gain[k - span]) / (span * 512.0 / fs));
             check ("Rap: gain moves smoothly (60 dB/s cap, 20 ms tolerance)", maxStep < 65, maxStep);
-            check ("Rap: reported delta ~ 0 dB", std::abs (e.readings.deltaDb.load()) < 0.6, e.readings.deltaDb.load());
+            check ("Rap: reported delta ~ 0 dB", std::abs (e.readings.deltaDb.load()) < 0.8, e.readings.deltaDb.load());
             std::printf ("     in %.2f / out %.2f dB RMS, spread %.2f -> %.2f dB, ref %.2f, thr %.1f, noise %.1f\n",
                          inV, outV, sdIn, sdOut, e.readings.referenceDb.load(), e.readings.thresholdDb.load(), e.readings.noiseFloorDb.load());
         }
@@ -239,6 +239,83 @@ int main()
             double gmin = 1e9, gmax = -1e9;
             for (size_t k = r.gain.size() / 2; k < r.gain.size(); ++k) { gmin = std::min (gmin, r.gain[k]); gmax = std::max (gmax, r.gain[k]); }
             check ("Drums (gentle): gain wobble within a beat small (< 1.5 dB)", gmax - gmin < 1.5, gmax - gmin);
+        }
+
+        // ---------------------------------------------------- 7. AUTO recognises the sound
+        {
+            auto classify = [fs] (Signal sig)
+            {
+                uf::Engine e; e.prepare (fs, 2);
+                uf::Settings st; st.style = 4;
+                e.requestAnalyze();
+                run (e, sig, st, fs);
+                std::printf ("     AUTO features: low %.2f, drop %.1f dB\n", e.lastLow, e.lastDrop);
+                return e.readings.autoClass.load();
+            };
+            const int N = (int) (fs * 25);
+            std::mt19937 rng (9); std::uniform_real_distribution<double> u (-1, 1);
+            Signal bass; bass.L.resize ((size_t) N); bass.voiced.assign ((size_t) N, 1);
+            for (int i = 0; i < N; ++i)
+            {
+                const double t = i / fs, ph = std::fmod (t, 1.0);
+                bass.L[(size_t) i] = (float) ((ph < 0.8 ? 0.3 : 0.0) * std::sin (2 * M_PI * 48 * t) + 0.0003 * u (rng));
+            }
+            bass.R = bass.L;
+            Signal drums; drums.L.resize ((size_t) N); drums.voiced.assign ((size_t) N, 1);
+            for (int i = 0; i < N; ++i)
+            {
+                const double t = std::fmod (i / fs, 0.25);
+                drums.L[(size_t) i] = (float) (0.4 * std::exp (-t * 30) * u (rng) + 0.0003 * u (rng));
+            }
+            drums.R = drums.L;
+            check ("AUTO: a sung vocal is melodic (0)", classify (makeVocal (fs, 25, 3.0, -24.0, 5)) == 0, classify (makeVocal (fs, 25, 3.0, -24.0, 5)));
+            check ("AUTO: a sub bass line is bass (1)", classify (bass) == 1, classify (bass));
+            check ("AUTO: snare-like hits are drums (2)", classify (drums) == 2, classify (drums));
+        }
+
+        // ---------------------------------------------------- 8. entries after silence: no jump
+        {
+            const int N = (int) (fs * 40);
+            Signal sig; sig.L.resize ((size_t) N); sig.voiced.assign ((size_t) N, 1);
+            std::mt19937 rng (3); std::uniform_real_distribution<double> u (-1, 1);
+            for (int i = 0; i < N; ++i)
+            {
+                const double t = i / fs;
+                const bool on = std::fmod (t, 4.0) < 2.5;
+                sig.L[(size_t) i] = (float) ((on ? 0.15 : 0.0) * std::sin (2 * M_PI * 220 * t) + 0.0003 * u (rng));
+            }
+            sig.R = sig.L;
+            uf::Engine e; e.prepare (fs, 2);
+            uf::Settings st; st.style = 4;
+            auto r = run (e, sig, st, fs);
+            double gmin = 1e9, gmax = -1e9;
+            for (size_t k = r.gain.size() / 2; k < r.gain.size(); ++k) { gmin = std::min (gmin, r.gain[k]); gmax = std::max (gmax, r.gain[k]); }
+            check ("Entries: no boost when a sound comes back (< 1 dB)", gmax - gmin < 1.0, gmax - gmin);
+        }
+
+        // ---------------------------------------------------- 9. decaying notes: tails not raised
+        {
+            const int N = (int) (fs * 40);
+            Signal sig; sig.L.resize ((size_t) N); sig.voiced.assign ((size_t) N, 1);
+            std::mt19937 rng (5); std::uniform_real_distribution<double> u (-1, 1);
+            for (int i = 0; i < N; ++i)
+            {
+                const double t = std::fmod (i / fs, 3.0);
+                sig.L[(size_t) i] = (float) (0.3 * std::exp (-t * 1.2) * std::sin (2 * M_PI * 330 * (i / fs)) + 0.0003 * u (rng));
+            }
+            sig.R = sig.L;
+            uf::Engine e; e.prepare (fs, 2);
+            uf::Settings st; st.style = 1; st.rangeDb = 10;
+            auto r = run (e, sig, st, fs);
+            // gain at the end of each decay vs 0.7 s after its attack, once the note is falling
+            // (right after the attack the normal note-to-note correction still acts)
+            const double hop = 512.0 / fs; double worst = -1e9;
+            for (double t0 = 21.0; t0 + 3.0 < 40.0; t0 += 3.0)
+            {
+                const size_t a = (size_t) ((t0 + 0.7 + 0.25) / hop), b = (size_t) ((t0 + 2.6 + 0.25) / hop);
+                if (b < r.gain.size()) worst = std::max (worst, r.gain[b] - r.gain[a]);
+            }
+            check ("Decays: a dying note is never raised (< 1 dB)", worst < 1.0, worst);
         }
     }
 

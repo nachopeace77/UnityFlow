@@ -12,6 +12,7 @@ Está pensado para **Fender Studio Pro / Studio One** y **FL Studio**, y funcion
 1. Insertas UnityFlow como **primer plugin** de la pista.
 2. Le das play: **analiza solo** el nivel de la pista (LEARNING xx%) y se fija (UNITY · LOCKED).
 3. A partir de ahí sube las partes bajas y baja las partes altas con movimientos suaves, y mantiene el promedio igual al original (el indicador **Δ vs input** marca ~0.0 dB).
+4. **Sin bombeo:** mientras un sonido se apaga (colas de notas, reverb, final de frase) nunca sube el volumen, y cuando un sonido vuelve después de un silencio tampoco da saltos: solo nivela lo que de verdad está más alto o más bajo.
 
 Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia y suena igual. Para repetir el análisis, pulsa **RE-ANALYZE**.
 
@@ -19,7 +20,7 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 
 | Control | Qué hace |
 |---|---|
-| **PRESET** | Elige el tipo de sonido. Ajusta la velocidad y el rango de la nivelación. Grupos: *Vocals* (Rap Vocal, Sung Vocal, Backing Vocals), *Drums & Percussion* (Kick, Snare, Hi-Hat, Percussion) e *Instruments* (Bass / 808, Pads, Rhythm Guitar, Lead Guitar, Plucks, Strings / Violin). |
+| **PRESET** | **Auto** (por defecto): al analizar, el plugin **reconoce solo** si es batería, bajo / 808 o un sonido melódico / voz y usa la respuesta natural para cada uno (lo que detectó aparece bajo REFERENCIA). Los demás presets fijan la velocidad a mano. Grupos: *Vocals* (Rap Vocal, Sung Vocal, Backing Vocals), *Drums & Percussion* (Kick, Snare, Hi-Hat, Percussion) e *Instruments* (Bass / 808, Pads, Rhythm Guitar, Lead Guitar, Plucks, Strings / Violin). |
 | **TARGET** | **AUTO (Unity)**, por defecto: el objetivo es el propio volumen promedio de la pista. Si **arrastras** la perilla pasa a **MANUAL** (nivela hacia un nivel fijo en dBFS RMS); doble clic vuelve a AUTO. La rueda del mouse no cambia el modo. |
 | **THRESHOLD** | **AUTO**, por defecto: detecta el ruido de fondo y se coloca por encima. Por debajo de este nivel (silencios, respiraciones, ruido) el plugin no se mueve y no cuenta ese audio. Girar = manual, doble clic = AUTO. |
 | **ANALYZE** | Aprende el nivel de referencia de la pista (se detiene solo). |
@@ -41,10 +42,10 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 
 En **Releases** (columna derecha del repo) descarga el instalador de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS, y **auval** para el AU de Mac, antes de publicarse.
 
-### Windows — `UnityFlow-2.0.5-Windows-Installer.exe`
+### Windows — `UnityFlow-2.0.6-Windows-Installer.exe`
 Ábrelo y sigue el asistente. Copia `UnityFlow.vst3` en `C:\Program Files\Common Files\VST3\` y añade un desinstalador en *Configuración → Aplicaciones*. Si Windows muestra «Windows protegió su PC» (el instalador no tiene firma de pago), pulsa **Más información → Ejecutar de todas formas**.
 
-### macOS — `UnityFlow-2.0.5-macOS-Installer.pkg`
+### macOS — `UnityFlow-2.0.6-macOS-Installer.pkg`
 Ábrelo y sigue el asistente (Apple Silicon e Intel). Instala:
 - **VST3** → `/Library/Audio/Plug-Ins/VST3/`
 - **Audio Unit (AU)** → `/Library/Audio/Plug-Ins/Components/` (Logic Pro, GarageBand)
