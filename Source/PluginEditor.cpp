@@ -446,6 +446,22 @@ void UnityFlowEditor::paintPanel (Graphics& g)
         g.setFont (theme::bold (12.5f));
         g.setColour (theme::text);
         g.drawText (value, Rectangle<float> (662.0f, 442.0f, 70.0f, 16.0f), Justification::centredLeft, false);
+
+        // AUTO preset: what it recognised (drums, bass/808, melodic)
+        if (kPresets[currentPreset()].style == 4)
+        {
+            const int cls = proc.readings().autoClass.load();
+            const String what = cls == 2 ? tr ("DRUMS", "BATER\xc3\x8d" "A")
+                              : cls == 1 ? tr ("BASS / 808", "BAJO / 808")
+                              : cls == 0 ? tr ("MELODIC", "MEL\xc3\x93" "DICO")
+                                         : tr ("DETECTING", "DETECTANDO");
+            auto f = theme::caps (8.5f, 0.12f);
+            for (float px = 8.5f; px > 6.0f && theme::textWidth (f, what) > 70.0f; px -= 0.5f)
+                f = theme::caps (px - 0.5f, 0.12f);
+            g.setFont (f);
+            g.setColour (cls < 0 ? theme::textDim : theme::accentA);
+            g.drawText (what, Rectangle<float> (662.0f, 459.0f, 72.0f, 12.0f), Justification::centredLeft, false);
+        }
     }
 
     // ---------------------------------------------------------------- footer
@@ -650,8 +666,8 @@ std::vector<TutorialOverlay::Step> UnityFlowEditor::tutorialSteps() const
             "Ganancia autom\xc3\xa1tica: UnityFlow escucha tu pista y la mantiene a un nivel parejo, nota tras nota, sin cambiar el nivel general del original (Unity). Este recorrido r\xc3\xa1pido te muestra para qu\xc3\xa9 sirve cada control." } },
         { Rectangle<float> (306.0f, 13.0f, 150.0f, 30.0f),
           { "Presets", "Presets" },
-          { "Choose the kind of track: vocals, drums, bass, guitars, strings... Each preset sets how fast UnityFlow reacts and how far it may correct.",
-            "Elige el tipo de pista: voces, bater\xc3\xad" "a, bajo, guitarras, cuerdas... Cada preset define qu\xc3\xa9 tan r\xc3\xa1pido reacciona UnityFlow y cu\xc3\xa1nto puede corregir." } },
+          { "Leave it on Auto: while analysing, UnityFlow recognises drums, bass / 808 or melodic sounds and voices, and levels each one the natural way (you see what it found under REFERENCE). The other presets set the speed by hand.",
+            "D\xc3\xa9jalo en Auto: al analizar, UnityFlow reconoce bater\xc3\xad" "a, bajo / 808 o sonidos mel\xc3\xb3" "dicos y voces, y nivela cada uno de forma natural (ver\xc3\xa1s lo que detect\xc3\xb3 bajo REFERENCIA). Los dem\xc3\xa1s presets fijan la velocidad a mano." } },
         { Rectangle<float> (464.0f, 13.0f, 30.0f, 30.0f),
           { "Bypass", "Bypass" },
           { "Turns the processing off so you can compare with the original sound.",
