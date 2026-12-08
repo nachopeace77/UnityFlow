@@ -91,7 +91,6 @@ void UnityFlowProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("refLocked", locked, nullptr);
     state.setProperty ("refDb", (double) r.referenceDb.load(), nullptr);
     state.setProperty ("refWeight", (double) engine.getReferenceWeight(), nullptr);
-    state.setProperty ("levelMode", engine.isModeKnown() ? engine.getLevelMode() : -1, nullptr);
 
     if (auto xml = state.createXml())
         copyXmlToBinary (*xml, destData);
@@ -107,15 +106,11 @@ void UnityFlowProcessor::setStateInformation (const void* data, int sizeInBytes)
             const bool locked = (bool) tree.getProperty ("refLocked", false);
             const float refDb = (float) (double) tree.getProperty ("refDb", -150.0);
             const float weight = (float) (double) tree.getProperty ("refWeight", 1500.0);
-            const int mode = (int) tree.getProperty ("levelMode", -1);
             apvts.replaceState (tree);
 
             // A session saved with a learned reference keeps it: no new analysis.
             if (locked && refDb > -140.0f)
                 engine.restoreReference (refDb, true, weight);
-            // ... and the kind of sound it detected: it levels right away
-            if (mode >= 0)
-                engine.restoreMode (mode);
         }
     }
 }
