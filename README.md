@@ -40,33 +40,22 @@ Al volver a abrir una sesión guardada **no re-analiza**: conserva su referencia
 
 ## Descargar e instalar
 
-En **Releases** (columna derecha del repo) descarga el instalador de tu sistema. Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS, y **auval** para el AU de Mac, antes de publicarse.
+Enlaces de descarga fijos: siempre bajan la última versión publicada, así que no cambian cuando sale una actualización.
 
-### Windows — `UnityFlow-2.0.6-Windows-Installer.exe`
+- **Windows:** https://github.com/nachopeace77/UnityFlow/releases/latest/download/UnityFlow-Windows-Installer.exe
+- **macOS:** https://github.com/nachopeace77/UnityFlow/releases/latest/download/UnityFlow-macOS-Installer.pkg
+
+Cada versión se compila automáticamente y pasa **pluginval** (nivel 10) en Windows y macOS, y **auval** para el AU de Mac, antes de publicarse.
+
+### Windows — `UnityFlow-Windows-Installer.exe`
 Ábrelo y sigue el asistente. Copia `UnityFlow.vst3` en `C:\Program Files\Common Files\VST3\` y añade un desinstalador en *Configuración → Aplicaciones*. Si Windows muestra «Windows protegió su PC» (el instalador no tiene firma de pago), pulsa **Más información → Ejecutar de todas formas**.
 
-### macOS — `UnityFlow-2.0.6-macOS-Installer.pkg`
+### macOS — `UnityFlow-macOS-Installer.pkg`
 Ábrelo y sigue el asistente (Apple Silicon e Intel). Instala:
 - **VST3** → `/Library/Audio/Plug-Ins/VST3/`
 - **Audio Unit (AU)** → `/Library/Audio/Plug-Ins/Components/` (Logic Pro, GarageBand)
 
 Sin comandos de Terminal. Como el instalador no está firmado con un certificado de Apple, la primera vez macOS puede bloquearlo: clic derecho sobre el `.pkg` → **Abrir** → **Abrir** (o *Ajustes del Sistema → Privacidad y seguridad → Abrir igualmente*).
-
-### Instalación manual (zip)
-También están los `.zip` con el plugin suelto: en Windows copia `UnityFlow.vst3` a la carpeta VST3; en Mac copia `UnityFlow.vst3` y `UnityFlow.component` a sus carpetas y quita la cuarentena:
-```
-xattr -dr com.apple.quarantine /Library/Audio/Plug-Ins/VST3/UnityFlow.vst3 /Library/Audio/Plug-Ins/Components/UnityFlow.component
-```
-
-### En el DAW
-- **Fender Studio Pro / Studio One:** Opciones → Ubicaciones → Plug-ins VST → *Volver a escanear*.
-- **FL Studio:** Options → Manage plugins → *Find more plugins*.
-- **Logic Pro:** Audio Units → Peace Audio Labs → UnityFlow.
-
-UnityFlow aparece bajo el fabricante **Peace Audio Labs**.
-
-### Prueba recomendada antes de usarlo en un proyecto
-Carga el plugin, abre y cierra su ventana, cierra el DAW y comprueba en el Administrador de tareas (Windows) o Monitor de actividad (Mac) que el proceso del DAW desaparece por completo.
 
 ## Compilar
 

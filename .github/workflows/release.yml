@@ -200,11 +200,29 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Create GitHub release
+      - name: Create GitHub release (fixed installer names, tag = version)
         env:
           GH_TOKEN: ${{ github.token }}
+        shell: bash
         run: |
-          gh release create "v2.0.${{ github.run_number }}" dist/* \
+          set -e
+          cd dist
+          ls -la
+          WIN=$(ls UnityFlow-*-Windows-Installer.exe | head -n 1)
+          VER=${WIN#UnityFlow-}
+          VER=${VER%-Windows-Installer.exe}
+          echo "Version: $VER"
+          mkdir -p ../publish
+          cp "$WIN" ../publish/UnityFlow-Windows-Installer.exe
+          MAC=$(ls UnityFlow-*-macOS-Installer.pkg 2>/dev/null | head -n 1 || true)
+          if [ -n "$MAC" ]; then cp "$MAC" ../publish/UnityFlow-macOS-Installer.pkg; fi
+          cd ../publish
+          ls -la
+          # Same version built again: replace its release so the links keep pointing at one file
+          gh release delete "v$VER" --repo "${{ github.repository }}" --cleanup-tag --yes || true
+          gh release create "v$VER" ./* \
             --repo "${{ github.repository }}" \
-            --title "UnityFlow v2.0.${{ github.run_number }}" \
-            --notes "UnityFlow 2 by Peace Audio Labs — Unity leveling (same level in, same level out). Installers: Windows (VST3) and macOS (VST3 + AU, Universal). Validated with pluginval (strictness 10) and auval. See README for installation."
+            --target "${{ github.sha }}" \
+            --latest \
+            --title "UnityFlow $VER" \
+            --notes "UnityFlow $VER by Peace Audio Labs — Unity leveling (same level in, same level out). Windows: UnityFlow-Windows-Installer.exe (VST3). macOS: UnityFlow-macOS-Installer.pkg (VST3 + AU, Apple Silicon + Intel). Fixed download links (always the latest version): https://github.com/${{ github.repository }}/releases/latest/download/UnityFlow-Windows-Installer.exe and https://github.com/${{ github.repository }}/releases/latest/download/UnityFlow-macOS-Installer.pkg"
