@@ -60,6 +60,15 @@ inline juce::String versionFromAsset (const juce::String& name)
     return {};
 }
 
+/** "v2.0.7" -> "2.0.7"; empty unless it looks like a version (digits and dots). */
+inline juce::String versionFromTag (juce::String tag)
+{
+    tag = tag.trim().trimCharactersAtStart ("vV");
+    if (tag.isEmpty() || ! tag.containsOnly ("0123456789.") || ! tag.containsChar ('.'))
+        return {};
+    return tag;
+}
+
 class Checker final : private juce::Thread
 {
 public:
@@ -94,21 +103,20 @@ private:
             const auto json = juce::JSON::parse (text);
             info.url = json.getProperty ("html_url", releasesPage).toString();
 
-            // The release tag is a build number: the real version is in the installer's name.
-            juce::String version;
+            // The release tag is the version ("v2.0.7") and the installers keep fixed names
+            // ("UnityFlow-Windows-Installer.exe"), so the download links never change.
+            // Older releases had a build-number tag and the version in the installer's name.
+            juce::String version = versionFromTag (json.getProperty ("tag_name", {}).toString());
             const auto suffix = installerSuffix();
             if (auto* assets = json.getProperty ("assets", {}).getArray())
                 for (auto& a : *assets)
                 {
                     const auto name = a.getProperty ("name", {}).toString();
-                    const auto v = versionFromAsset (name);
-                    if (v.isEmpty()) continue;
-                    if (version.isEmpty()) version = v;
-                    if (suffix.isNotEmpty() && name.endsWithIgnoreCase (suffix))
-                    {
+                    if (! (name.startsWith (assetPrefix) && suffix.isNotEmpty() && name.endsWithIgnoreCase (suffix)))
+                        continue;
+                    info.url = a.getProperty ("browser_download_url", info.url).toString();
+                    if (const auto v = versionFromAsset (name); v.isNotEmpty() && versionFromTag (v).isNotEmpty())
                         version = v;
-                        info.url = a.getProperty ("browser_download_url", info.url).toString();
-                    }
                 }
 
             if (version.isNotEmpty())
