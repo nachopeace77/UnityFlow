@@ -11,8 +11,8 @@
 
 namespace updates
 {
-inline constexpr const char* latestReleaseApi = "https://api.github.com/repos/nachopeace77/UnityFlow/releases/latest";
-inline constexpr const char* releasesPage     = "https://github.com/nachopeace77/UnityFlow/releases/latest";
+inline constexpr const char* latestReleaseApi = "https://api.github.com/repos/nachopeace77/unityflow-releases/releases/latest";
+inline constexpr const char* releasesPage     = "https://github.com/nachopeace77/unityflow-releases/releases/latest";
 inline constexpr const char* assetPrefix      = "UnityFlow-";
 
 struct Info

@@ -1,13 +1,16 @@
 name: Build UnityFlow
 
+# Se compila solo al publicar una version: Actions -> Build UnityFlow -> Run workflow.
+# Asi no se gastan minutos con cada cambio.
 on:
-  push:
-    branches: [ main ]
   workflow_dispatch:
 
 permissions:
   contents: write
   issues: write
+
+env:
+  HAS_RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN != '' }}
 
 jobs:
   engine-tests:
@@ -226,3 +229,21 @@ jobs:
             --latest \
             --title "UnityFlow $VER" \
             --notes "UnityFlow $VER by Peace Audio Labs — Unity leveling (same level in, same level out). Windows: UnityFlow-Windows-Installer.exe (VST3). macOS: UnityFlow-macOS-Installer.pkg (VST3 + AU, Apple Silicon + Intel). Fixed download links (always the latest version): https://github.com/${{ github.repository }}/releases/latest/download/UnityFlow-Windows-Installer.exe and https://github.com/${{ github.repository }}/releases/latest/download/UnityFlow-macOS-Installer.pkg"
+
+      # Copia publica de los instaladores (repositorio solo de instaladores).
+      # Necesita el secreto RELEASES_TOKEN; si no esta configurado, se omite.
+      - name: Publish to unityflow-releases
+        if: env.HAS_RELEASES_TOKEN == 'true'
+        env:
+          RELEASES_TOKEN: ${{ secrets.RELEASES_TOKEN }}
+        shell: bash
+        run: |
+          set -e
+          cd publish
+          VER=$(ls ../dist/UnityFlow-*-Windows-Installer.exe | head -n 1); VER=${VER##*/UnityFlow-}; VER=${VER%-Windows-Installer.exe}
+          export GH_TOKEN="$RELEASES_TOKEN"
+          R=nachopeace77/unityflow-releases
+          gh release delete "v$VER" --repo "$R" --cleanup-tag --yes || true
+          gh release create "v$VER" ./* --repo "$R" --latest \
+            --title "UnityFlow $VER" \
+            --notes "UnityFlow $VER by Peace Audio Labs. Fixed download links: https://github.com/$R/releases/latest/download/UnityFlow-Windows-Installer.exe and https://github.com/$R/releases/latest/download/UnityFlow-macOS-Installer.pkg"
