@@ -166,7 +166,11 @@ public:
             return;
 
         handleCommands();
-        setupStyle (s.style == 4 ? kClassStyle[(size_t) std::max (0, autoClassNow)] : s.style);
+        // AUTO (style 4) never snaps to one of the four fixed presets below: it owns
+        // detTau/gainTau/slewDbPerSec directly, eased continuously in updateAutoResponse().
+        // The presets stay exactly as they are for anyone who picks one by hand.
+        if (s.style == 4) styleIndex = 4;
+        else               setupStyle (s.style);
 
         const float ceilLin = 0.96605f;            // -0.3 dBFS
         const double wetTarget = s.bypass ? 0.0 : 1.0;
@@ -317,15 +321,18 @@ private:
         gatedNow = ! active;
         readings.gated.store (gatedNow);
 
-        // ---- AUTO: what kind of sound is this? (while learning, or until known)
+        // ---- AUTO: what kind of sound is this, right now? Runs continuously for as
+        //      long as AUTO is selected — never locks into a fixed answer, never
+        //      hands the track a "preset": the response it rides is recalculated
+        //      from what is actually playing, a little at a time, for as long as
+        //      the track plays (see updateAutoResponse()).
         {
             const double pM = accMono / subLen, pL = accLow / subLen;
             accMono = accLow = 0.0;
-            if (analyzing || autoClassNow < 0)
+            if (s.style == 4)
             {
                 collectFeatures (pM, pL, active);
-                if (! analyzing && autoClassNow < 0 && featN >= 800.0)
-                    decideClass();                                   // never analysed: decide after 8 s of sound
+                updateAutoResponse (active, pM, pL);
             }
         }
 
@@ -353,7 +360,7 @@ private:
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
                     hasRef = true; locked = true; analyzing = false;
-                    decideClass();
+                    // AUTO keeps listening and adjusting on its own (updateAutoResponse()); nothing to "decide" here now
                     pinLT = poutLT = trimN = pinD = poutD = dCount = 0.0;   // unity loop learns from the leveled part only
                     progressShown = 1.0f;
                 }
@@ -530,6 +537,13 @@ private:
         {
             autoClassNow = std::clamp (pendingClass.load(), -1, 2);
             readings.autoClass.store (autoClassNow);
+            // a reopened project: seed the continuous engine from the saved label so it
+            // starts near the right response at once, instead of a few seconds of a
+            // neutral guess — it still keeps listening and drifting from there on.
+            if (autoClassNow == 1)      { emaLow = 0.85; targetDetTau = kBassDet; targetGainTau = kBassGain; targetSlew = kBassSlew; }
+            else if (autoClassNow == 2) { emaLow = 0.30; targetDetTau = kDrumDet; targetGainTau = kDrumGain; targetSlew = kDrumSlew; }
+            else if (autoClassNow == 0) { emaLow = 0.15; targetDetTau = kMelDet;  targetGainTau = kMelGain;  targetSlew = kMelSlew; }
+            if (autoClassNow >= 0) { detTau = targetDetTau; gainTau = targetGainTau; slewDbPerSec = targetSlew; }
         }
         if (cmdAnalyze.exchange (false))
         {
@@ -560,7 +574,9 @@ private:
     // --------------------------------------------------- AUTO: sound features
     void resetFeatures()
     {
-        featN = featAll = featLow = 0.0;
+        featN = 0.0;
+        emaLow = 0.2;
+        targetDetTau = kMelDet; targetGainTau = kMelGain; targetSlew = kMelSlew;
         s3Ring.fill (0.0); monoRing.fill (0.0);
         featBlk = 0; lastOnset = -100; nPending = 0; nDrops = 0;
     }
@@ -572,7 +588,6 @@ private:
         monoRing[at (k)] = pM;
         const double s3 = pM + monoRing[at (k - 1)] + monoRing[at (k - 2)];   // 30 ms
         s3Ring[at (k)] = s3;
-        if (active) { featN += 1.0; featAll += pM; featLow += pL; }
 
         // attacks: the last 30 ms are 6 dB over the quietest 30 ms just before
         if (active && k >= 10 && k - lastOnset >= 6 && nPending < (int) pending.size())
@@ -603,10 +618,27 @@ private:
         }
     }
 
-    void decideClass()
+    // Continuous AUTO engine. No "class" is ever chosen and then locked to a fixed
+    // table: every ~10 ms this reads how much of the sound sits in the lows (a
+    // slow, always-adapting average, not a one-off measurement) and how its
+    // recent attacks behave (do they die away at once, like a drum, or ring on,
+    // like a bowed note?), and turns those two continuous readings directly into
+    // the response the gain rides — blended, never switched. A held, sustained
+    // sound (bowed strings, pads, long vowels) is additionally eased further so
+    // it never "breathes" with the music the way a plucked or rhythmic line can.
+    // The old 0/1/2 class label is kept only so the interface can show a name
+    // ("bajo", "tambor", "melódico") for what the engine is currently leaning
+    // towards — it has no effect on the sound.
+    void updateAutoResponse (bool active, double pM, double pL)
     {
-        if (featN < 200.0) return;                                   // not enough sound yet
-        const double low = featLow / std::max (featAll, 1e-20);
+        if (active)
+        {
+            const double a = 1.0 - std::exp (-0.01 / 4.0);           // ~4 s: follows the mix, not each note
+            const double share = std::clamp (pL / std::max (pM, 1e-20), 0.0, 1.0);
+            emaLow += a * (share - emaLow);
+            featN = std::min (featN + 1.0, 1.0e7);                   // warm-up / "have we listened enough" gate
+        }
+
         double drop = 0.0;
         const int n = std::min (nDrops, (int) drops.size());
         if (n > 0)
@@ -616,12 +648,44 @@ private:
             std::nth_element (tmp.begin(), tmp.begin() + n / 2, tmp.begin() + n);
             drop = tmp[(size_t) (n / 2)];
         }
-        lastDrop = drop; lastLow = low;
-        int cls = 0;                                                 // melodic sounds, voices
-        if (low >= 0.75)                 cls = 1;                    // sub, 808, bass: mostly lows
-        else if (n >= 5 && drop >= 10.0) cls = 2;                    // drums: hits that die at once
-        autoClassNow = cls;
-        readings.autoClass.store (cls);
+        lastDrop = drop; lastLow = emaLow;
+
+        // continuous weights (0..1), smooth ramps instead of hard thresholds — a sound
+        // can sit "a bit bass-y, a bit sustained" at once; nothing here ever picks one
+        // bucket and discards the rest.
+        const double bassW = smoothstep (emaLow, 0.40, 0.75);
+        const double hitty = smoothstep (drop, 6.0, 14.0) * smoothstep ((double) n, 2.0, 6.0);
+        const double drumW = hitty * (1.0 - bassW);
+        const double sustainW = (1.0 - drumW) * (1.0 - bassW) * (1.0 - smoothstep ((double) n, 0.0, 4.0));
+        const double melW = std::clamp (1.0 - bassW - drumW, 0.0, 1.0);
+
+        targetDetTau  = melW * kMelDet  + bassW * kBassDet  + drumW * kDrumDet;
+        targetGainTau = melW * kMelGain + bassW * kBassGain + drumW * kDrumGain;
+        targetSlew    = melW * kMelSlew + bassW * kBassSlew + drumW * kDrumSlew;
+        // a sustained, non-percussive sound (real violins and voices move this way) gets an
+        // extra, independent push toward a gentler, slower-breathing response
+        targetGainTau *= (1.0 + 0.8 * sustainW);
+        targetSlew    /= (1.0 + 0.8 * sustainW);
+
+        // ease the response itself towards that target over ~1.5 s: the ballistics never
+        // jump from one fixed number to another, they drift, the same way the sound does
+        const double ea = 1.0 - std::exp (-0.01 / 1.5);
+        detTau       += ea * (targetDetTau  - detTau);
+        gainTau      += ea * (targetGainTau - gainTau);
+        slewDbPerSec += ea * (targetSlew    - slewDbPerSec);
+
+        if (featN >= 200.0)                                          // only label once it has heard enough
+        {
+            const int cls = bassW >= melW && bassW >= drumW ? 1 : (drumW >= melW ? 2 : 0);
+            autoClassNow = cls;
+            readings.autoClass.store (cls);
+        }
+    }
+
+    static double smoothstep (double x, double lo, double hi) noexcept
+    {
+        const double t = std::clamp ((x - lo) / std::max (hi - lo, 1e-9), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
     }
 
     // --------------------------------------------------- limiter window min (O(1))
@@ -697,8 +761,13 @@ private:
     double recentMax = -150.0;
     static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
     int sinceEntry = 0;
-    // AUTO: melodic -> medium, bass/808 -> slow, drums -> gentle
-    static constexpr std::array<int, 3> kClassStyle { 1, 2, 3 };
+    // AUTO: continuous anchors the live blend leans towards (not fixed presets —
+    // see updateAutoResponse()). Manual styles 0-3 still read the table in setupStyle().
+    static constexpr double kMelDet = 0.12, kMelGain = 0.10, kMelSlew = 35.0;
+    static constexpr double kBassDet = 0.4, kBassGain = 0.35, kBassSlew = 20.0;
+    static constexpr double kDrumDet = 1.6, kDrumGain = 1.0,  kDrumSlew = 4.0;
+    double emaLow = 0.2;
+    double targetDetTau = kMelDet, targetGainTau = kMelGain, targetSlew = kMelSlew;
     int autoClassNow = -1;
     std::atomic<int> pendingClass { -1 };
     std::atomic<bool> cmdClass { false };
@@ -712,7 +781,7 @@ private:
 public:
     double lastDrop = 0.0, lastLow = 0.0;                            // test read-out
 private:
-    double detTau = 0.8, gainTau = 0.6, slewDbPerSec = 12.0;
+    double detTau = kMelDet, gainTau = kMelGain, slewDbPerSec = kMelSlew;
     double detPow = 0.0, varMean = -30.0, varVar = 9.0;
     double gStar = 0.0, gRide = 0.0, gBlock = 0.0, gSample = 0.0;
     double trimApplied = 0.0, trim = 0.0, pinLT = 0.0, poutLT = 0.0, trimCount = 0.0, trimN = 0.0, pinD = 0.0, poutD = 0.0, dCount = 0.0;
