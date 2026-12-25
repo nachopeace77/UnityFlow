@@ -1,0 +1,43 @@
+name: Test build (Windows only, no release)
+
+on:
+  workflow_dispatch:
+
+jobs:
+  engine-tests:
+    name: Engine tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and run the offline engine tests
+        shell: bash
+        run: |
+          g++ -O2 -std=c++17 -ISource Tests/EngineTests.cpp -o engine-tests
+          ./engine-tests
+
+  build-windows:
+    name: Build Windows VST3 (test, no installer, no release)
+    needs: engine-tests
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        shell: bash
+        run: cmake -S . -B build -A x64 -DUF_BUILD_INSTALLER=OFF
+
+      - name: Build
+        shell: bash
+        run: cmake --build build --config Release --parallel 4
+
+      - name: Zip the VST3 for download
+        shell: bash
+        run: |
+          mkdir -p dist
+          (cd build/UnityFlow_artefacts/Release/VST3 && 7z a -tzip "../../../../dist/UnityFlow-TEST-Windows-VST3.zip" UnityFlow.vst3)
+          ls -la dist
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: UnityFlow-TEST-Windows-VST3
+          path: dist/*
