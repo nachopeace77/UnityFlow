@@ -89,6 +89,10 @@ void UnityFlowProcessor::getStateInformation (juce::MemoryBlock& destData)
     auto& r = engine.readings;
     const bool locked = r.referenceLocked.load();
     state.setProperty ("refLocked", locked, nullptr);
+    // Marks a lock this build knows was asked for with ANALYZE / RE-ANALYZE. Builds before
+    // this marker locked the reference on their own when an instance started, so their
+    // "refLocked" says nothing about what the user wanted (see setStateInformation).
+    state.setProperty ("refLockUser", locked, nullptr);
     state.setProperty ("refDb", (double) r.referenceDb.load(), nullptr);
     state.setProperty ("refWeight", (double) engine.getReferenceWeight(), nullptr);
     state.setProperty ("autoClass", engine.getAutoClass(), nullptr);
@@ -104,7 +108,12 @@ void UnityFlowProcessor::setStateInformation (const void* data, int sizeInBytes)
         if (xml->hasTagName (apvts.state.getType()))
         {
             auto tree = juce::ValueTree::fromXml (*xml);
-            const bool locked = (bool) tree.getProperty ("refLocked", false);
+            // Only a lock saved together with "refLockUser" was really requested. Older builds
+            // locked every instance by themselves a few seconds after it started; restoring
+            // that frozen reference made AUTO push every quieter section of the song up to
+            // the level of the first seconds (up to +10 dB). Those sessions start adaptive.
+            const bool locked = (bool) tree.getProperty ("refLocked", false)
+                             && (bool) tree.getProperty ("refLockUser", false);
             const float refDb = (float) (double) tree.getProperty ("refDb", -150.0);
             const float weight = (float) (double) tree.getProperty ("refWeight", 1500.0);
             apvts.replaceState (tree);

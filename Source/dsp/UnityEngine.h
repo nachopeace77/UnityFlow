@@ -132,7 +132,7 @@ public:
         limGain = 1.0;
         wet = lastSettings.bypass ? 0.0 : 1.0;
         gatedNow = true;
-        recentMax = -150.0; sinceEntry = 0;
+        recentMax = -150.0; sinceEntry = 0; gatedRun = 0; jumpRun = 0; cameFromSilence = false; holdCeiling = 100.0;
         lowState = accMono = accLow = 0.0;
         resetFeatures();
     }
@@ -166,7 +166,11 @@ public:
             return;
 
         handleCommands();
-        setupStyle (s.style == 4 ? kClassStyle[(size_t) std::max (0, autoClassNow)] : s.style);
+        // AUTO (style 4) never snaps to one of the four fixed presets below: it owns
+        // detTau/gainTau/slewDbPerSec directly, eased continuously in updateAutoResponse().
+        // The presets stay exactly as they are for anyone who picks one by hand.
+        if (s.style == 4) styleIndex = 4;
+        else               setupStyle (s.style);
 
         const float ceilLin = 0.96605f;            // -0.3 dBFS
         const double wetTarget = s.bypass ? 0.0 : 1.0;
@@ -317,19 +321,23 @@ private:
         gatedNow = ! active;
         readings.gated.store (gatedNow);
 
-        // ---- AUTO: what kind of sound is this? (while learning, or until known)
+        // ---- AUTO: what kind of sound is this, right now? Runs continuously for as
+        //      long as AUTO is selected — never locks into a fixed answer, never
+        //      hands the track a "preset": the response it rides is recalculated
+        //      from what is actually playing, a little at a time, for as long as
+        //      the track plays (see updateAutoResponse()).
         {
             const double pM = accMono / subLen, pL = accLow / subLen;
             accMono = accLow = 0.0;
-            if (analyzing || autoClassNow < 0)
+            if (s.style == 4)
             {
                 collectFeatures (pM, pL, active);
-                if (! analyzing && autoClassNow < 0 && featN >= 800.0)
-                    decideClass();                                   // never analysed: decide after 8 s of sound
+                updateAutoResponse (active, pM, pL);
             }
         }
 
         // ---- reference learning
+        refFallingFast = false;   // only the adaptive (unlocked) branch below can set this true
         if (analyzing)
         {
             if (active)
@@ -352,8 +360,18 @@ private:
                 {
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
-                    hasRef = true; locked = true; analyzing = false;
-                    decideClass();
+                    refPow = anaSum / anaCount;     // seeds the ongoing adaptive reference below, if it stays unlocked
+                    shortPow = refPow; fastPow = refPow;
+                    hasRef = true; analyzing = false;
+                    // A brand new instance analyzes itself automatically (analyzing = true from
+                    // construction, with no button ever pressed) -- that first pass should settle
+                    // on a sensible starting level and then keep adapting per section (below),
+                    // not freeze there for the rest of the file just because *an* analysis ran.
+                    // Only an analysis the user actually asked for (the ANALYZE / RE-ANALYZE
+                    // button -- requestAnalyze(), see userRequestedAnalysis) should truly lock the
+                    // reference and stop it moving again, matching what LOCKED/FIJADO promises.
+                    locked = userRequestedAnalysis;
+                    // AUTO keeps listening and adjusting on its own (updateAutoResponse()); nothing to "decide" here now
                     pinLT = poutLT = trimN = pinD = poutD = dCount = 0.0;   // unity loop learns from the leveled part only
                     progressShown = 1.0f;
                 }
@@ -366,13 +384,77 @@ private:
                 }
             }
         }
-        else if (active)
+        else if (active && ! locked)
         {
-            // keep integrating the whole song (like an integrated meter), so the
-            // reference converges to the track's true overall average
-            refSum += pIn; refCount += 1.0;
-            capWeights (refSum, refCount);
-            if (refCount > 150.0) { reference = powToDb (refSum / refCount); hasRef = true; }
+            // First ~1.5 s: plain cumulative average, exactly as before -- this just
+            // gives AUTO a sane starting point before anything adaptive kicks in.
+            if (refCount <= 150.0)
+            {
+                refSum += pIn; refCount += 1.0;
+                if (refCount > 150.0) { refPow = refSum / refCount; shortPow = refPow; fastPow = refPow; reference = powToDb (refPow); hasRef = true; }
+            }
+            else
+            {
+                // From here on the reference used to keep integrating forever (capped at a
+                // 3-minute memory, capWeights/kCap) -- in effect the whole song's own average
+                // for anything shorter than that. Every section, however long a producer
+                // deliberately held it quieter or louder on purpose (strings dropping back for
+                // a verse, say), was measured against -- and pulled toward -- that one
+                // song-wide number, fighting the arrangement instead of respecting it.
+                //
+                // Track it instead with its own short memory, and let it fall toward a newly
+                // sustained QUIETER passage noticeably faster than it climbs toward a louder
+                // one. That asymmetry is deliberate: the complaint this fixes is specifically
+                // AUTO continuing to boost a passage a producer deliberately held back (a
+                // string part dropped for a verse, say) -- once that passage has clearly
+                // settled in as the new normal, AUTO should stop pushing it up and just even
+                // out the notes inside it. A loud passage, on the other hand, should still get
+                // substantially leveled down rather than being adopted as the new normal right
+                // away, so it keeps most of the benefit the chorus/verse tests below check for.
+                // Decide "louder or quieter than normal right now" from a ~2 s linear-power
+                // average (shortPow), not the raw 10 ms block -- a single syllable or note
+                // dipping below refPow is not a new section, and reacting to every one of those
+                // was fast enough to disturb ordinary phrase-to-phrase variance (confirmed by the
+                // "Rap" test, which has no deliberate sections at all). This must stay in the same
+                // (linear-power) domain as refPow: comparing it against an average taken in the dB
+                // domain (as the detector's own varMean is) is systematically biased -- the mean of
+                // several dB values sits below the dB of their mean power even in a perfectly
+                // steady passage, so that comparison reads "quieter" almost all the time.
+                const double raShort = 1.0 - std::exp (-0.01 / 2.0);
+                shortPow += raShort * (pIn - shortPow);
+                fastPow += (1.0 - std::exp (-0.01 / 0.5)) * (pIn - fastPow);
+                const bool quieterNow = shortPow < refPow;
+                // Tested on real material (string loops with deliberately quieter and louder
+                // sections): a slow climb (it used to be 20 s) left every louder section that
+                // follows a quiet one squashed by 5-9 dB for many seconds -- a "radical" level
+                // change of its own. Follow sections at the same pace both ways, and when the
+                // last half second is clearly (> 3 dB) above the reference, a new, louder
+                // section has started: catch up with it within about a second.
+                // ...but only once it has stayed that loud for 1.5 s: a swell or a burst of a
+                // second or so (REIGN at 0:27, say) is something to level, not a new section.
+                jumpRun = (! quieterNow && fastPow > refPow * kRefJumpRatio) ? jumpRun + 1 : 0;
+                const bool jumpUp = jumpRun > kRefJumpHold;
+                const double tau = quieterNow ? kRefTauDown : (jumpUp ? kRefTauJump : kRefTauUp);
+                const double ra = 1.0 - std::exp (-0.01 / tau);
+                // A sound dying away (note tails, reverb, the end of a phrase -- its level well
+                // under what it just was, see the decay guard below) is not a new, quieter
+                // section: letting the reference sink with every fade-out dragged it 10-15 dB
+                // down, and the next phrase was then cut hard to match. Hold it during tails.
+                const bool tail = levelDb < recentMax - kGuardDrop;
+                if (! (tail && quieterNow))
+                    refPow += ra * (pIn - refPow);
+                reference = powToDb (refPow);
+                refCount = std::min (refCount + 1.0, kRefMemory);   // kept only as saved "weight" metadata
+                // The reference is still actively chasing a newly quieter passage down -- hold
+                // the gain from rising for this too (see decay guard below), not just while the
+                // raw level itself is decaying. Otherwise, once the ordinary decay guard releases
+                // (which only watches the last couple of seconds of raw level, much faster than
+                // the reference's own few-second fall), gain can snap up to chase a target that
+                // hasn't finished settling yet -- a brief, unwanted boost right after a loud
+                // section ends, which is exactly the "overshoot" this whole fix exists to remove.
+                // (only matters when the reference IS the target: a manual target ignores it)
+                refFallingFast = s.targetAuto && quieterNow && (reference - powToDb (shortPow) > 0.5);
+            }
         }
 
         readings.analyzing.store (analyzing);
@@ -406,7 +488,28 @@ private:
         const double detA = 1.0 - std::exp (-0.01 / (detTau * adapt));
         if (detPow <= 0.0) detPow = p300;
         if (sinceEntry == kEntryBlocks && p300 > detPow) detPow = p300;
-        if (active) detPow += detA * (p300 - detPow);
+        // A phrase that starts after more than a second of real silence, already 6 dB or more
+        // above the reference, is a new section (the strings coming back in full after a quiet
+        // passage and a break): adopt its level at once instead of cutting it for the couple of
+        // seconds the reference would need to climb there.
+        if (! active && gatedRun > kSilenceBlocks) cameFromSilence = true;
+        if (sinceEntry == kEntryBlocks)
+        {
+            if (cameFromSilence && s.targetAuto && ! locked && ! analyzing && hasRef && refCount > 150.0
+                && p300 > refPow * 4.0)
+            {
+                refPow = shortPow = fastPow = p300;
+                reference = powToDb (refPow);
+            }
+            cameFromSilence = false;
+        }
+        // the detector reacts twice as fast to a RISE in level, so a swell is caught (and cut)
+        // while it is happening instead of after its peak has already gone by
+        if (active)
+        {
+            const double dA = p300 > detPow ? 1.0 - std::exp (-0.01 / (detTau * adapt * kCutFaster)) : detA;
+            detPow += dA * (p300 - detPow);
+        }
         const double detDb = powToDb (detPow);
 
         // ---- decay guard: while a sound is dying away (its level is well under what it just
@@ -414,7 +517,7 @@ private:
         //      and nothing pumps up. A part that STAYS quieter is raised once the recent
         //      maximum (falling 3 dB/s) has come down to it.
         recentMax = std::max (active ? (double) levelDb : -150.0, recentMax - kGuardRelease * 0.01);
-        const bool decaying = active && levelDb < recentMax - kGuardDrop;
+        const bool decaying = active && (levelDb < recentMax - kGuardDrop || refFallingFast);
         const bool entering = active && sinceEntry < kEntryBlocks;   // the 300 ms RMS is still filling
 
         // ---- desired correction (held while gated)
@@ -424,16 +527,52 @@ private:
             const double db = styleIndex == 3 ? 0.75 : 0.25;  // soft dead band (gentle keeps a wide one)
             g = std::abs (g) < db ? 0.0 : g - std::copysign (db, g);
             g = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
-            if ((decaying || entering) && g > gRide) g = gRide; // fading or just entering: hold, never raise
+            if (entering && g > gRide) g = gRide;   // just entering: hold briefly, never raise
+            // While decaying (or while the reference is still chasing a newly quieter passage
+            // down), gain must not rise -- but once that gate lifts, it should not be able to
+            // snap straight up to whatever is currently wanted either: a single louder note
+            // right after the transition (recentMax briefly catching back up, or the reference
+            // finishing its own fall) used to be enough to release the hold in one block and let
+            // gain leap to a not-yet-settled target, where it would then get stuck (this hold
+            // only ever blocks a further rise, it never pulls gain back down once it is up).
+            // Track the ceiling instead of the raw flag: it clamps to gRide while held (so it
+            // falls with gRide, never lets it rise), and once released it relaxes back up at the
+            // same rate the decay guard itself uses (kGuardRelease), so the gain eases back up
+            // rather than jumping.
+            if (decaying) holdCeiling = gRide;
+            else holdCeiling = std::min (holdCeiling + kGuardRelease * 0.01, 100.0);
+            g = std::min (g, holdCeiling);
             gStar = g;
         }
         else if (! haveTarget)
             gStar = 0.0;
 
+        // ---- real silence (gated for more than 1 s): ease the correction back to unity.
+        //      Nobody hears gain move while nothing is playing, and with a per-section
+        //      reference the neutral point is 0 dB. Without this, the correction of the
+        //      last note before a pause (often a cut on a loud hit) was frozen through the
+        //      silence and the next phrase started squashed by it.
+        gatedRun = active ? 0 : std::min (gatedRun + 1, 1000000);
+        if (! active && gatedRun > kSilenceBlocks && haveTarget && s.targetAuto)   // unity mode only: a manual target is a deliberate level
+        {
+            const double rr = 1.0 - std::exp (-0.01 / kSilenceRelax);
+            gStar += rr * (0.0 - gStar);
+            gRide += rr * (0.0 - gRide);
+            // ...and the long-term unity trim too. Cutting a loud hit makes the trim build up a
+            // matching boost (output must equal input on average); left alone in a silence, that
+            // boost was all that remained of the gain, so the gain climbed through the pause and the
+            // next entry started several dB up -- +3 to +5 dB on a looped bell, tested on the real
+            // session audio. The neutral point after a real silence is 0 dB, trim included.
+            trim += rr * (0.0 - trim);
+            holdCeiling = std::max (holdCeiling, gRide);
+        }
+
         // ---- smooth + slew-limit the correction
-        const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt));
+        // cuts move twice as fast as boosts: loud swells get controlled, quiet notes are
+        // never yanked up in a hurry
+        const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt * (gStar < gRide ? kCutFaster : 1.0)));
         double next = gRide + ga * (gStar - gRide);
-        const double up = slewDbPerSec * 0.01, down = up * 1.3;
+        const double up = slewDbPerSec * 0.01, down = up * 1.3 / kCutFaster;
         next = std::clamp (next, gRide - down, gRide + up);
         gRide = next;
 
@@ -447,11 +586,18 @@ private:
             trimCount += 1.0;
             if (alignedActive && trimCount > 100.0)
             {
-                // Whole-song memory (cumulative, sliding after 3 min) so sections inside
-                // the song are still evened out; the current trim is divided out of the
-                // measured output, so there is no wind-up.
+                // This used to run on the same 3-minute memory as kCap -- which fought the
+                // reference fix above just as hard as the old reference did: cut a 40 s
+                // chorus down by 5 dB to respect the producer's own mix, and this loop would
+                // spend the *next* couple of minutes quietly adding gain back to the verses
+                // around it, to force the long-term output average back to matching input
+                // again. Give it the same short, section-sized memory (kRefMemory) as the
+                // reference instead, so it only ever corrects the engine's own small residual
+                // drift (slew limiting, the dead band, the decay guard) over the last ~20 s,
+                // not the large, deliberate level differences between sections that the
+                // reference fix is specifically meant to leave alone.
                 pinLT += pInAligned; poutLT += pOut / dbToPow (trimApplied); trimN += 1.0;
-                if (trimN > kCap) { const double k = kCap / trimN; pinLT *= k; poutLT *= k; trimN = kCap; }
+                if (trimN > kRefMemory) { const double k = kRefMemory / trimN; pinLT *= k; poutLT *= k; trimN = kRefMemory; }
                 const double want = std::clamp ((double) powToDb (pinLT) - powToDb (poutLT), -6.0, 6.0);
                 trim += (1.0 - std::exp (-0.01 / 3.0)) * (want - trim);
             }
@@ -518,6 +664,9 @@ private:
             hasRef = locked;
             refCount = locked ? std::max (1.0, (double) pendingRefWeight.load()) : 0.0;
             refSum = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) * refCount : 0.0;
+            refPow = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) : 0.0;
+            shortPow = refPow; fastPow = refPow;
+            if (locked) userRequestedAnalysis = true;   // a saved, locked reference was a deliberate ANALYZE
             analyzing = false;
             progressShown = locked ? 1.0f : 0.0f;
         }
@@ -530,13 +679,21 @@ private:
         {
             autoClassNow = std::clamp (pendingClass.load(), -1, 2);
             readings.autoClass.store (autoClassNow);
+            // a reopened project: seed the continuous engine from the saved label so it
+            // starts near the right response at once, instead of a few seconds of a
+            // neutral guess — it still keeps listening and drifting from there on.
+            if (autoClassNow == 1)      { emaLow = 0.85; targetDetTau = kBassDet; targetGainTau = kBassGain; targetSlew = kBassSlew; }
+            else if (autoClassNow == 2) { emaLow = 0.30; targetDetTau = kDrumDet; targetGainTau = kDrumGain; targetSlew = kDrumSlew; }
+            else if (autoClassNow == 0) { emaLow = 0.15; targetDetTau = kMelDet;  targetGainTau = kMelGain;  targetSlew = kMelSlew; }
+            if (autoClassNow >= 0) { detTau = targetDetTau; gainTau = targetGainTau; slewDbPerSec = targetSlew; }
         }
         if (cmdAnalyze.exchange (false))
         {
             resetFeatures();
             analyzing = true;
             locked = false;
-            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0;
+            userRequestedAnalysis = true;   // ANALYZE/RE-ANALYZE was actually pressed: this one really locks
+            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0; refPow = 0.0; shortPow = 0.0; fastPow = 0.0;
             pinLT = poutLT = trimCount = trimN = 0.0;
             anaHist.fill (0.f); anaHistPos = 0; anaHistCount = 0;
             progressShown = 0.0f;
@@ -560,7 +717,9 @@ private:
     // --------------------------------------------------- AUTO: sound features
     void resetFeatures()
     {
-        featN = featAll = featLow = 0.0;
+        featN = 0.0;
+        emaLow = 0.2;
+        targetDetTau = kMelDet; targetGainTau = kMelGain; targetSlew = kMelSlew;
         s3Ring.fill (0.0); monoRing.fill (0.0);
         featBlk = 0; lastOnset = -100; nPending = 0; nDrops = 0;
     }
@@ -572,7 +731,6 @@ private:
         monoRing[at (k)] = pM;
         const double s3 = pM + monoRing[at (k - 1)] + monoRing[at (k - 2)];   // 30 ms
         s3Ring[at (k)] = s3;
-        if (active) { featN += 1.0; featAll += pM; featLow += pL; }
 
         // attacks: the last 30 ms are 6 dB over the quietest 30 ms just before
         if (active && k >= 10 && k - lastOnset >= 6 && nPending < (int) pending.size())
@@ -603,10 +761,27 @@ private:
         }
     }
 
-    void decideClass()
+    // Continuous AUTO engine. No "class" is ever chosen and then locked to a fixed
+    // table: every ~10 ms this reads how much of the sound sits in the lows (a
+    // slow, always-adapting average, not a one-off measurement) and how its
+    // recent attacks behave (do they die away at once, like a drum, or ring on,
+    // like a bowed note?), and turns those two continuous readings directly into
+    // the response the gain rides — blended, never switched. A held, sustained
+    // sound (bowed strings, pads, long vowels) is additionally eased further so
+    // it never "breathes" with the music the way a plucked or rhythmic line can.
+    // The old 0/1/2 class label is kept only so the interface can show a name
+    // ("bajo", "tambor", "melódico") for what the engine is currently leaning
+    // towards — it has no effect on the sound.
+    void updateAutoResponse (bool active, double pM, double pL)
     {
-        if (featN < 200.0) return;                                   // not enough sound yet
-        const double low = featLow / std::max (featAll, 1e-20);
+        if (active)
+        {
+            const double a = 1.0 - std::exp (-0.01 / 4.0);           // ~4 s: follows the mix, not each note
+            const double share = std::clamp (pL / std::max (pM, 1e-20), 0.0, 1.0);
+            emaLow += a * (share - emaLow);
+            featN = std::min (featN + 1.0, 1.0e7);                   // warm-up / "have we listened enough" gate
+        }
+
         double drop = 0.0;
         const int n = std::min (nDrops, (int) drops.size());
         if (n > 0)
@@ -616,12 +791,44 @@ private:
             std::nth_element (tmp.begin(), tmp.begin() + n / 2, tmp.begin() + n);
             drop = tmp[(size_t) (n / 2)];
         }
-        lastDrop = drop; lastLow = low;
-        int cls = 0;                                                 // melodic sounds, voices
-        if (low >= 0.75)                 cls = 1;                    // sub, 808, bass: mostly lows
-        else if (n >= 5 && drop >= 10.0) cls = 2;                    // drums: hits that die at once
-        autoClassNow = cls;
-        readings.autoClass.store (cls);
+        lastDrop = drop; lastLow = emaLow;
+
+        // continuous weights (0..1), smooth ramps instead of hard thresholds — a sound
+        // can sit "a bit bass-y, a bit sustained" at once; nothing here ever picks one
+        // bucket and discards the rest.
+        const double bassW = smoothstep (emaLow, 0.40, 0.75);
+        const double hitty = smoothstep (drop, 6.0, 14.0) * smoothstep ((double) n, 2.0, 6.0);
+        const double drumW = hitty * (1.0 - bassW);
+        const double sustainW = (1.0 - drumW) * (1.0 - bassW) * (1.0 - smoothstep ((double) n, 0.0, 4.0));
+        const double melW = std::clamp (1.0 - bassW - drumW, 0.0, 1.0);
+
+        targetDetTau  = melW * kMelDet  + bassW * kBassDet  + drumW * kDrumDet;
+        targetGainTau = melW * kMelGain + bassW * kBassGain + drumW * kDrumGain;
+        targetSlew    = melW * kMelSlew + bassW * kBassSlew + drumW * kDrumSlew;
+        // a sustained, non-percussive sound (real violins and voices move this way) gets an
+        // extra, independent push toward a gentler, slower-breathing response
+        targetGainTau *= (1.0 + 0.8 * sustainW);
+        targetSlew    /= (1.0 + 0.8 * sustainW);
+
+        // ease the response itself towards that target over ~1.5 s: the ballistics never
+        // jump from one fixed number to another, they drift, the same way the sound does
+        const double ea = 1.0 - std::exp (-0.01 / 1.5);
+        detTau       += ea * (targetDetTau  - detTau);
+        gainTau      += ea * (targetGainTau - gainTau);
+        slewDbPerSec += ea * (targetSlew    - slewDbPerSec);
+
+        if (featN >= 200.0)                                          // only label once it has heard enough
+        {
+            const int cls = bassW >= melW && bassW >= drumW ? 1 : (drumW >= melW ? 2 : 0);
+            autoClassNow = cls;
+            readings.autoClass.store (cls);
+        }
+    }
+
+    static double smoothstep (double x, double lo, double hi) noexcept
+    {
+        const double t = std::clamp ((x - lo) / std::max (hi - lo, 1e-9), 0.0, 1.0);
+        return t * t * (3.0 - 2.0 * t);
     }
 
     // --------------------------------------------------- limiter window min (O(1))
@@ -657,6 +864,18 @@ private:
     static constexpr double kRideLookahead = 0.25;     // seconds
     static constexpr int kPowHist = 25;                // 250 ms of 10 ms blocks
     static constexpr double kCap = 18000.0;            // 3 min of 10 ms blocks, then sliding
+    static constexpr double kRefMemory = 2000.0;       // ~20 s of 10 ms blocks: saved "weight" cap for
+                                                        // a restored reference -- separate from kCap,
+                                                        // which stays 3 min for the unity-trim/delta loops
+    static constexpr double kRefTauDown = 3.0;         // s: how fast the reference falls toward a newly
+                                                        // sustained quieter passage (see "reference learning")
+    static constexpr double kRefTauUp   = 3.0;         // s: how fast it climbs toward a louder one
+    static constexpr double kRefTauJump = 0.7;         // s: ... when a clearly louder section has just started
+    static constexpr double kRefJumpRatio = 2.0;       // linear power: > 3 dB over the reference = new section...
+    static constexpr int kRefJumpHold = 150;            // ...once it has lasted 1.5 s (10 ms blocks)
+    static constexpr double kCutFaster = 0.5;          // cuts (and the detector's attack) twice as fast as boosts
+    static constexpr double kSilenceRelax = 0.5;       // s: gain eases back to unity during real silences...
+    static constexpr int kSilenceBlocks = 100;          // ...longer than 1 s (shorter breaths keep the phrase's gain)
     static constexpr int kRms = 30, kLevels = 800, kAnaHist = 6, kAnaMin = 500, kAnaMax = 1500;
 
     double fs = 44100.0;
@@ -684,7 +903,18 @@ private:
     // reference
     bool analyzing = true;          // a new instance analyzes by itself
     bool locked = false, hasRef = false;
+    bool userRequestedAnalysis = false;   // true only once requestAnalyze() (the ANALYZE/RE-ANALYZE
+                                           // button) has actually been called -- see "reference learning"
     double reference = -150.0, anaSum = 0.0, refSum = 0.0, refCount = 0.0;
+    bool refFallingFast = false;   // true while the reference is actively chasing a newly quieter
+                                    // passage down (see "reference learning" and the decay guard)
+    double shortPow = 0.0;   // ~2 s linear-power running average, used only to decide "louder or
+                             // quieter than normal right now" for the reference below -- comparing
+                             // it to refPow (both linear power) avoids the bias of comparing an
+                             // average-of-dB-values against a dB-of-average-power, which are not
+                             // the same number even in a perfectly steady passage (Jensen's gap)
+    double fastPow = 0.0;   // ~0.5 s linear-power average: spots a new, louder section quickly
+    double refPow = 0.0;    // linear-power running average backing `reference` once warmed up (see above)
     int anaCount = 0;
     std::array<float, kAnaHist> anaHist {};
     int anaHistPos = 0, anaHistCount = 0;
@@ -695,10 +925,19 @@ private:
     // decay guard
     static constexpr double kGuardRelease = 3.0, kGuardDrop = 3.0;   // dB/s, dB
     double recentMax = -150.0;
+    double holdCeiling = 100.0;   // soft release ceiling for the decay guard -- see onSubBlock
     static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
     int sinceEntry = 0;
-    // AUTO: melodic -> medium, bass/808 -> slow, drums -> gentle
-    static constexpr std::array<int, 3> kClassStyle { 1, 2, 3 };
+    int gatedRun = 0;                // 10 ms blocks of continuous silence
+    int jumpRun = 0;                 // 10 ms blocks the level has stayed clearly above the reference
+    bool cameFromSilence = false;    // the current entry followed more than 1 s of silence
+    // AUTO: continuous anchors the live blend leans towards (not fixed presets —
+    // see updateAutoResponse()). Manual styles 0-3 still read the table in setupStyle().
+    static constexpr double kMelDet = 0.12, kMelGain = 0.10, kMelSlew = 35.0;
+    static constexpr double kBassDet = 0.4, kBassGain = 0.35, kBassSlew = 20.0;
+    static constexpr double kDrumDet = 1.6, kDrumGain = 1.0,  kDrumSlew = 4.0;
+    double emaLow = 0.2;
+    double targetDetTau = kMelDet, targetGainTau = kMelGain, targetSlew = kMelSlew;
     int autoClassNow = -1;
     std::atomic<int> pendingClass { -1 };
     std::atomic<bool> cmdClass { false };
@@ -712,7 +951,7 @@ private:
 public:
     double lastDrop = 0.0, lastLow = 0.0;                            // test read-out
 private:
-    double detTau = 0.8, gainTau = 0.6, slewDbPerSec = 12.0;
+    double detTau = kMelDet, gainTau = kMelGain, slewDbPerSec = kMelSlew;
     double detPow = 0.0, varMean = -30.0, varVar = 9.0;
     double gStar = 0.0, gRide = 0.0, gBlock = 0.0, gSample = 0.0;
     double trimApplied = 0.0, trim = 0.0, pinLT = 0.0, poutLT = 0.0, trimCount = 0.0, trimN = 0.0, pinD = 0.0, poutD = 0.0, dCount = 0.0;
