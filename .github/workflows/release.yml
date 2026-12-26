@@ -83,7 +83,9 @@ jobs:
             cmake_args: -A x64
             zip: UnityFlow-Windows-VST3.zip
           - name: macOS
-            os: macos-latest
+            # macos-latest (Apple Silicon) had no free GitHub runners for 45 min on 2026-12-26;
+            # the Intel runner still builds the universal binary (arm64 + x86_64) with the same Xcode.
+            os: macos-15-intel
             cmake_args: -DCMAKE_BUILD_TYPE=Release "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64"
             zip: UnityFlow-macOS-VST3-AU.zip
 
