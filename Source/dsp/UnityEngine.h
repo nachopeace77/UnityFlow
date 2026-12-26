@@ -558,6 +558,12 @@ private:
             const double rr = 1.0 - std::exp (-0.01 / kSilenceRelax);
             gStar += rr * (0.0 - gStar);
             gRide += rr * (0.0 - gRide);
+            // ...and the long-term unity trim too. Cutting a loud hit makes the trim build up a
+            // matching boost (output must equal input on average); left alone in a silence, that
+            // boost was all that remained of the gain, so the gain climbed through the pause and the
+            // next entry started several dB up -- +3 to +5 dB on a looped bell, tested on the real
+            // session audio. The neutral point after a real silence is 0 dB, trim included.
+            trim += rr * (0.0 - trim);
             holdCeiling = std::max (holdCeiling, gRide);
         }
 
