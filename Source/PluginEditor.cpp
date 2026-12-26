@@ -224,13 +224,38 @@ void UnityFlowEditor::timerCallback()
     const float peakDisplayA = 1.0f - std::exp (-(1.0f / 30.0f) / 0.15f);
     outPeakDisplay += peakDisplayA * (outPeakHold - outPeakDisplay);
 
-    // DIN (dynamics = peak - rms) is derived from the two cells above, so it
-    // inherits their jumpiness. Ease the displayed number on top of that with its
-    // own ~1 s time constant so it reads as a steady figure rather than a twitch
-    // every time a new peak is caught.
-    const float dynRaw = (outPeakDisplay > -140.0f && outRms > -140.0f) ? outPeakDisplay - outRms : 0.0f;
-    const float dynDisplayA = 1.0f - std::exp (-(1.0f / 30.0f) / 1.0f);
-    dynDisplay += dynDisplayA * (dynRaw - dynDisplay);
+    // RMS and DIN cells, measured the way a normal meter does. They used to be eased dB
+    // numbers: averaging decibels reads low on anything with attacks, every pause dragged
+    // the RMS cell down toward -100 dB or lower, and DIN (= a peak held for 5 s minus that
+    // collapsing RMS) showed impossible values like 50-70 dB. Now:
+    //  * RMS  = the engine's 300 ms AES17 RMS, averaged in POWER over the last 1.5 s
+    //           (steady enough to read, still the true RMS of what just played);
+    //  * DIN  = loudest sample peak minus the power-averaged RMS over the same last 3 s,
+    //           i.e. the real crest factor of the music; it is only updated while something
+    //           is actually playing, so pauses don't turn it into nonsense.
+    meterPow[(size_t) meterPos] = outRmsRaw > -140.0f ? std::pow (10.0f, outRmsRaw / 10.0f) : 0.0f;
+    meterPk[(size_t) meterPos]  = outPkNow;
+    meterPos = (meterPos + 1) % (int) meterPow.size();
+    meterFill = jmin (meterFill + 1, (int) meterPow.size());
+    auto windowPow = [this] (int frames)
+    {
+        frames = jmin (frames, meterFill);
+        double sum = 0.0;
+        for (int k = 1; k <= frames; ++k)
+            sum += meterPow[(size_t) ((meterPos - k + (int) meterPow.size()) % (int) meterPow.size())];
+        return frames > 0 ? sum / frames : 0.0;
+    };
+    const double p15 = windowPow (45), p3 = windowPow (90);
+    rmsShown = p15 > 1.0e-15 ? (float) (10.0 * std::log10 (p15)) : -150.0f;
+    float pk3 = -150.0f;
+    for (int k = 1; k <= meterFill; ++k)
+        pk3 = jmax (pk3, meterPk[(size_t) ((meterPos - k + (int) meterPk.size()) % (int) meterPk.size())]);
+    const float rms3 = p3 > 1.0e-15 ? (float) (10.0 * std::log10 (p3)) : -150.0f;
+    if (rms3 > -70.0f && pk3 > -140.0f)
+    {
+        const float dynDisplayA = 1.0f - std::exp (-(1.0f / 30.0f) / 0.5f);
+        dynDisplay += dynDisplayA * (jmax (0.0f, pk3 - rms3) - dynDisplay);
+    }
 
     history.push (inRms, outRms, bypassed ? 0.0f : gainDb, (targetAuto && ! hasRef) ? -150.0f : targetDb, thresholdDb, ! thrAuto);
 
@@ -415,7 +440,7 @@ void UnityFlowEditor::paintPanel (Graphics& g)
         g.setColour (theme::textMid);
         g.drawText (tr ("\xce\x94 vs input", "\xce\x94 vs entrada"), Rectangle<float> (600.0f, 240.0f, 124.0f - dw - 6.0f, 14.0f), Justification::centredRight, false);
 
-        const float pk = outPeakDisplay, rms = outRms;
+        const float pk = outPeakDisplay, rms = rmsShown;
         const float dyn = dynDisplay;
         struct Cell { String label; String value; Colour c; const char* unit; };
         auto dbv = [] (float v) { return v <= -140.0f ? String (CharPointer_UTF8 ("-\xe2\x88\x9e")) : theme::fmt1 (v); };

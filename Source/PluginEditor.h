@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "PluginProcessor.h"
@@ -114,6 +115,11 @@ private:
     float gainDb = 0.f, inRms = -150.f, outRms = -150.f, outPeakHold = -150.f;
     float outPeakDisplay = -150.f;  // eased copy of outPeakHold shown in the PICO cell (never used for audio)
     float dynDisplay = 0.f;         // eased copy of the DIN (peak - rms) cell
+    // RMS / DIN cells: averaged in POWER over a fixed window (like a normal meter), not as an
+    // eased dB number -- see the timer in PluginEditor.cpp. 30 frames = 1 s at the 30 Hz refresh.
+    std::array<float, 90> meterPow {}, meterPk {};
+    int meterPos = 0, meterFill = 0;
+    float rmsShown = -150.f;
     int outPeakFrames = 0;
     float targetDb = -150.f, thresholdDb = -50.f, noiseDb = -150.f, refDb = -150.f, deltaDb = 0.f, progress = 0.f;
     bool analyzing = false, locked = false, hasRef = false, bypassed = false, targetAuto = true, thrAuto = true;

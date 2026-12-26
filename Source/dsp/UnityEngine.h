@@ -132,7 +132,7 @@ public:
         limGain = 1.0;
         wet = lastSettings.bypass ? 0.0 : 1.0;
         gatedNow = true;
-        recentMax = -150.0; sinceEntry = 0; gatedRun = 0; holdCeiling = 100.0;
+        recentMax = -150.0; sinceEntry = 0; gatedRun = 0; jumpRun = 0; cameFromSilence = false; holdCeiling = 100.0;
         lowState = accMono = accLow = 0.0;
         resetFeatures();
     }
@@ -430,7 +430,10 @@ private:
                 // change of its own. Follow sections at the same pace both ways, and when the
                 // last half second is clearly (> 3 dB) above the reference, a new, louder
                 // section has started: catch up with it within about a second.
-                const bool jumpUp = ! quieterNow && fastPow > refPow * kRefJumpRatio;
+                // ...but only once it has stayed that loud for 1.5 s: a swell or a burst of a
+                // second or so (REIGN at 0:27, say) is something to level, not a new section.
+                jumpRun = (! quieterNow && fastPow > refPow * kRefJumpRatio) ? jumpRun + 1 : 0;
+                const bool jumpUp = jumpRun > kRefJumpHold;
                 const double tau = quieterNow ? kRefTauDown : (jumpUp ? kRefTauJump : kRefTauUp);
                 const double ra = 1.0 - std::exp (-0.01 / tau);
                 // A sound dying away (note tails, reverb, the end of a phrase -- its level well
@@ -485,7 +488,28 @@ private:
         const double detA = 1.0 - std::exp (-0.01 / (detTau * adapt));
         if (detPow <= 0.0) detPow = p300;
         if (sinceEntry == kEntryBlocks && p300 > detPow) detPow = p300;
-        if (active) detPow += detA * (p300 - detPow);
+        // A phrase that starts after more than a second of real silence, already 6 dB or more
+        // above the reference, is a new section (the strings coming back in full after a quiet
+        // passage and a break): adopt its level at once instead of cutting it for the couple of
+        // seconds the reference would need to climb there.
+        if (! active && gatedRun > kSilenceBlocks) cameFromSilence = true;
+        if (sinceEntry == kEntryBlocks)
+        {
+            if (cameFromSilence && s.targetAuto && ! locked && ! analyzing && hasRef && refCount > 150.0
+                && p300 > refPow * 4.0)
+            {
+                refPow = shortPow = fastPow = p300;
+                reference = powToDb (refPow);
+            }
+            cameFromSilence = false;
+        }
+        // the detector reacts twice as fast to a RISE in level, so a swell is caught (and cut)
+        // while it is happening instead of after its peak has already gone by
+        if (active)
+        {
+            const double dA = p300 > detPow ? 1.0 - std::exp (-0.01 / (detTau * adapt * kCutFaster)) : detA;
+            detPow += dA * (p300 - detPow);
+        }
         const double detDb = powToDb (detPow);
 
         // ---- decay guard: while a sound is dying away (its level is well under what it just
@@ -538,9 +562,11 @@ private:
         }
 
         // ---- smooth + slew-limit the correction
-        const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt));
+        // cuts move twice as fast as boosts: loud swells get controlled, quiet notes are
+        // never yanked up in a hurry
+        const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt * (gStar < gRide ? kCutFaster : 1.0)));
         double next = gRide + ga * (gStar - gRide);
-        const double up = slewDbPerSec * 0.01, down = up * 1.3;
+        const double up = slewDbPerSec * 0.01, down = up * 1.3 / kCutFaster;
         next = std::clamp (next, gRide - down, gRide + up);
         gRide = next;
 
@@ -839,7 +865,9 @@ private:
                                                         // sustained quieter passage (see "reference learning")
     static constexpr double kRefTauUp   = 3.0;         // s: how fast it climbs toward a louder one
     static constexpr double kRefTauJump = 0.7;         // s: ... when a clearly louder section has just started
-    static constexpr double kRefJumpRatio = 2.0;       // linear power: > 3 dB over the reference = new section
+    static constexpr double kRefJumpRatio = 2.0;       // linear power: > 3 dB over the reference = new section...
+    static constexpr int kRefJumpHold = 150;            // ...once it has lasted 1.5 s (10 ms blocks)
+    static constexpr double kCutFaster = 0.5;          // cuts (and the detector's attack) twice as fast as boosts
     static constexpr double kSilenceRelax = 0.5;       // s: gain eases back to unity during real silences...
     static constexpr int kSilenceBlocks = 100;          // ...longer than 1 s (shorter breaths keep the phrase's gain)
     static constexpr int kRms = 30, kLevels = 800, kAnaHist = 6, kAnaMin = 500, kAnaMax = 1500;
@@ -895,6 +923,8 @@ private:
     static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
     int sinceEntry = 0;
     int gatedRun = 0;                // 10 ms blocks of continuous silence
+    int jumpRun = 0;                 // 10 ms blocks the level has stayed clearly above the reference
+    bool cameFromSilence = false;    // the current entry followed more than 1 s of silence
     // AUTO: continuous anchors the live blend leans towards (not fixed presets —
     // see updateAutoResponse()). Manual styles 0-3 still read the table in setupStyle().
     static constexpr double kMelDet = 0.12, kMelGain = 0.10, kMelSlew = 35.0;
