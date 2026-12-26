@@ -132,7 +132,7 @@ public:
         limGain = 1.0;
         wet = lastSettings.bypass ? 0.0 : 1.0;
         gatedNow = true;
-        recentMax = -150.0; sinceEntry = 0; holdCeiling = 100.0;
+        recentMax = -150.0; sinceEntry = 0; gatedRun = 0; holdCeiling = 100.0;
         lowState = accMono = accLow = 0.0;
         resetFeatures();
     }
@@ -361,7 +361,7 @@ private:
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
                     refPow = anaSum / anaCount;     // seeds the ongoing adaptive reference below, if it stays unlocked
-                    shortPow = refPow;
+                    shortPow = refPow; fastPow = refPow;
                     hasRef = true; analyzing = false;
                     // A brand new instance analyzes itself automatically (analyzing = true from
                     // construction, with no button ever pressed) -- that first pass should settle
@@ -391,7 +391,7 @@ private:
             if (refCount <= 150.0)
             {
                 refSum += pIn; refCount += 1.0;
-                if (refCount > 150.0) { refPow = refSum / refCount; shortPow = refPow; reference = powToDb (refPow); hasRef = true; }
+                if (refCount > 150.0) { refPow = refSum / refCount; shortPow = refPow; fastPow = refPow; reference = powToDb (refPow); hasRef = true; }
             }
             else
             {
@@ -422,10 +422,24 @@ private:
                 // steady passage, so that comparison reads "quieter" almost all the time.
                 const double raShort = 1.0 - std::exp (-0.01 / 2.0);
                 shortPow += raShort * (pIn - shortPow);
+                fastPow += (1.0 - std::exp (-0.01 / 0.5)) * (pIn - fastPow);
                 const bool quieterNow = shortPow < refPow;
-                const double tau = quieterNow ? kRefTauDown : kRefTauUp;
+                // Tested on real material (string loops with deliberately quieter and louder
+                // sections): a slow climb (it used to be 20 s) left every louder section that
+                // follows a quiet one squashed by 5-9 dB for many seconds -- a "radical" level
+                // change of its own. Follow sections at the same pace both ways, and when the
+                // last half second is clearly (> 3 dB) above the reference, a new, louder
+                // section has started: catch up with it within about a second.
+                const bool jumpUp = ! quieterNow && fastPow > refPow * kRefJumpRatio;
+                const double tau = quieterNow ? kRefTauDown : (jumpUp ? kRefTauJump : kRefTauUp);
                 const double ra = 1.0 - std::exp (-0.01 / tau);
-                refPow += ra * (pIn - refPow);
+                // A sound dying away (note tails, reverb, the end of a phrase -- its level well
+                // under what it just was, see the decay guard below) is not a new, quieter
+                // section: letting the reference sink with every fade-out dragged it 10-15 dB
+                // down, and the next phrase was then cut hard to match. Hold it during tails.
+                const bool tail = levelDb < recentMax - kGuardDrop;
+                if (! (tail && quieterNow))
+                    refPow += ra * (pIn - refPow);
                 reference = powToDb (refPow);
                 refCount = std::min (refCount + 1.0, kRefMemory);   // kept only as saved "weight" metadata
                 // The reference is still actively chasing a newly quieter passage down -- hold
@@ -435,7 +449,8 @@ private:
                 // the reference's own few-second fall), gain can snap up to chase a target that
                 // hasn't finished settling yet -- a brief, unwanted boost right after a loud
                 // section ends, which is exactly the "overshoot" this whole fix exists to remove.
-                refFallingFast = quieterNow && (reference - powToDb (shortPow) > 0.5);
+                // (only matters when the reference IS the target: a manual target ignores it)
+                refFallingFast = s.targetAuto && quieterNow && (reference - powToDb (shortPow) > 0.5);
             }
         }
 
@@ -507,6 +522,20 @@ private:
         }
         else if (! haveTarget)
             gStar = 0.0;
+
+        // ---- real silence (gated for more than 1 s): ease the correction back to unity.
+        //      Nobody hears gain move while nothing is playing, and with a per-section
+        //      reference the neutral point is 0 dB. Without this, the correction of the
+        //      last note before a pause (often a cut on a loud hit) was frozen through the
+        //      silence and the next phrase started squashed by it.
+        gatedRun = active ? 0 : std::min (gatedRun + 1, 1000000);
+        if (! active && gatedRun > kSilenceBlocks && haveTarget && s.targetAuto)   // unity mode only: a manual target is a deliberate level
+        {
+            const double rr = 1.0 - std::exp (-0.01 / kSilenceRelax);
+            gStar += rr * (0.0 - gStar);
+            gRide += rr * (0.0 - gRide);
+            holdCeiling = std::max (holdCeiling, gRide);
+        }
 
         // ---- smooth + slew-limit the correction
         const double ga = 1.0 - std::exp (-0.01 / (gainTau * adapt));
@@ -604,7 +633,7 @@ private:
             refCount = locked ? std::max (1.0, (double) pendingRefWeight.load()) : 0.0;
             refSum = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) * refCount : 0.0;
             refPow = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) : 0.0;
-            shortPow = refPow;
+            shortPow = refPow; fastPow = refPow;
             if (locked) userRequestedAnalysis = true;   // a saved, locked reference was a deliberate ANALYZE
             analyzing = false;
             progressShown = locked ? 1.0f : 0.0f;
@@ -632,7 +661,7 @@ private:
             analyzing = true;
             locked = false;
             userRequestedAnalysis = true;   // ANALYZE/RE-ANALYZE was actually pressed: this one really locks
-            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0; refPow = 0.0; shortPow = 0.0;
+            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0; refPow = 0.0; shortPow = 0.0; fastPow = 0.0;
             pinLT = poutLT = trimCount = trimN = 0.0;
             anaHist.fill (0.f); anaHistPos = 0; anaHistCount = 0;
             progressShown = 0.0f;
@@ -808,9 +837,11 @@ private:
                                                         // which stays 3 min for the unity-trim/delta loops
     static constexpr double kRefTauDown = 3.0;         // s: how fast the reference falls toward a newly
                                                         // sustained quieter passage (see "reference learning")
-    static constexpr double kRefTauUp   = 20.0;        // s: how fast it climbs toward a louder one (much
-                                                        // slower, so a loud passage still gets substantially
-                                                        // leveled down rather than being "accepted" within it)
+    static constexpr double kRefTauUp   = 3.0;         // s: how fast it climbs toward a louder one
+    static constexpr double kRefTauJump = 0.7;         // s: ... when a clearly louder section has just started
+    static constexpr double kRefJumpRatio = 2.0;       // linear power: > 3 dB over the reference = new section
+    static constexpr double kSilenceRelax = 0.5;       // s: gain eases back to unity during real silences...
+    static constexpr int kSilenceBlocks = 100;          // ...longer than 1 s (shorter breaths keep the phrase's gain)
     static constexpr int kRms = 30, kLevels = 800, kAnaHist = 6, kAnaMin = 500, kAnaMax = 1500;
 
     double fs = 44100.0;
@@ -848,6 +879,7 @@ private:
                              // it to refPow (both linear power) avoids the bias of comparing an
                              // average-of-dB-values against a dB-of-average-power, which are not
                              // the same number even in a perfectly steady passage (Jensen's gap)
+    double fastPow = 0.0;   // ~0.5 s linear-power average: spots a new, louder section quickly
     double refPow = 0.0;    // linear-power running average backing `reference` once warmed up (see above)
     int anaCount = 0;
     std::array<float, kAnaHist> anaHist {};
@@ -862,6 +894,7 @@ private:
     double holdCeiling = 100.0;   // soft release ceiling for the decay guard -- see onSubBlock
     static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
     int sinceEntry = 0;
+    int gatedRun = 0;                // 10 ms blocks of continuous silence
     // AUTO: continuous anchors the live blend leans towards (not fixed presets —
     // see updateAutoResponse()). Manual styles 0-3 still read the table in setupStyle().
     static constexpr double kMelDet = 0.12, kMelGain = 0.10, kMelSlew = 35.0;
