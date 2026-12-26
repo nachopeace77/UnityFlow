@@ -189,9 +189,10 @@ void UnityFlowEditor::timerCallback()
     gainDb     = r.gainDb.load();
     // The engine already averages RMS over 300 ms, but at a 30 Hz UI refresh the
     // digits still change every frame -- too fast to actually read. Ease the
-    // numbers shown on screen with their own ~0.8 s time constant; this touches
-    // only the display (inRms/outRms here), never the audio or the gain engine.
-    const float displayA = 1.0f - std::exp (-(1.0f / 30.0f) / 0.8f);
+    // numbers shown on screen with their own ~1.6 s time constant (doubled again
+    // after the first pass still felt too fast to read); this touches only the
+    // display (inRms/outRms here), never the audio or the gain engine.
+    const float displayA = 1.0f - std::exp (-(1.0f / 30.0f) / 1.6f);
     const float inRmsRaw  = r.inRmsStereoDb.load();
     const float outRmsRaw = r.outRmsStereoDb.load();
     inRms  += displayA * (inRmsRaw  - inRms);
@@ -211,11 +212,25 @@ void UnityFlowEditor::timerCallback()
     meterIn.setLevels (r.inRmsDb[0].load(), r.inRmsDb[1].load(), inPk[0], inPk[1]);
     meterOut.setLevels (r.outRmsDb[0].load(), r.outRmsDb[1].load(), outPk[0], outPk[1]);
 
-    // PICO: hold the loudest peak for ~3 s, then ease it down slowly (~4.5 dB/s)
-    // instead of the old ~1.5 s hold / 15 dB/s drop -- slow enough to actually read.
+    // PICO: hold the loudest peak for ~5 s, then ease it down slowly (~1.8 dB/s)
+    // -- the previous 3 s hold / 4.5 dB/s drop still read as "too fast" in testing.
     const float outPkNow = jmax (outPk[0], outPk[1]);
-    if (outPkNow > outPeakHold) { outPeakHold = outPkNow; outPeakFrames = 90; }
-    else if (--outPeakFrames < 0) outPeakHold = jmax (-150.0f, outPeakHold - 0.15f);
+    if (outPkNow > outPeakHold) { outPeakHold = outPkNow; outPeakFrames = 150; }
+    else if (--outPeakFrames < 0) outPeakHold = jmax (-150.0f, outPeakHold - 0.06f);
+    // The hold value above still *jumps* to a new peak instantly (that's correct
+    // peak-detection), which is what made the PICO cell feel like it was flickering.
+    // Ease only the displayed digits toward it (~150 ms time constant -- fast enough
+    // to still catch real peaks, slow enough that the number doesn't appear to snap).
+    const float peakDisplayA = 1.0f - std::exp (-(1.0f / 30.0f) / 0.15f);
+    outPeakDisplay += peakDisplayA * (outPeakHold - outPeakDisplay);
+
+    // DIN (dynamics = peak - rms) is derived from the two cells above, so it
+    // inherits their jumpiness. Ease the displayed number on top of that with its
+    // own ~1 s time constant so it reads as a steady figure rather than a twitch
+    // every time a new peak is caught.
+    const float dynRaw = (outPeakDisplay > -140.0f && outRms > -140.0f) ? outPeakDisplay - outRms : 0.0f;
+    const float dynDisplayA = 1.0f - std::exp (-(1.0f / 30.0f) / 1.0f);
+    dynDisplay += dynDisplayA * (dynRaw - dynDisplay);
 
     history.push (inRms, outRms, bypassed ? 0.0f : gainDb, (targetAuto && ! hasRef) ? -150.0f : targetDb, thresholdDb, ! thrAuto);
 
@@ -400,8 +415,8 @@ void UnityFlowEditor::paintPanel (Graphics& g)
         g.setColour (theme::textMid);
         g.drawText (tr ("\xce\x94 vs input", "\xce\x94 vs entrada"), Rectangle<float> (600.0f, 240.0f, 124.0f - dw - 6.0f, 14.0f), Justification::centredRight, false);
 
-        const float pk = outPeakHold, rms = outRms;
-        const float dyn = (pk > -140.0f && rms > -140.0f) ? pk - rms : 0.0f;
+        const float pk = outPeakDisplay, rms = outRms;
+        const float dyn = dynDisplay;
         struct Cell { String label; String value; Colour c; const char* unit; };
         auto dbv = [] (float v) { return v <= -140.0f ? String (CharPointer_UTF8 ("-\xe2\x88\x9e")) : theme::fmt1 (v); };
         const Cell cells[3] = { { tr ("PEAK", "PICO"), dbv (pk), theme::text, "dBFS" },
