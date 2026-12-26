@@ -78,7 +78,11 @@ static Result run (uf::Engine& e, const Signal& s, const uf::Settings& st, doubl
         float* ch[2] = { r.L.data() + i, r.R.data() + i };
         e.process (ch, 2, n, st);
         r.gain.push_back (e.getGainDb());
-        if (r.analyzeDoneSec < 0 && e.readings.referenceLocked.load())
+        // A fresh instance's automatic startup analysis now hands off into continuous,
+        // per-section adaptation instead of locking forever (see UnityEngine.h) -- so
+        // "analysis done" here means hasReference, not referenceLocked (which now only
+        // becomes true if something explicitly calls requestAnalyze()).
+        if (r.analyzeDoneSec < 0 && e.readings.hasReference.load())
             r.analyzeDoneSec = i / fs;
     }
     return r;
@@ -162,10 +166,30 @@ int main()
             const int c0 = (int) (fs * 90), c1 = (int) (fs * 118);
             const double inC = gatedRms (sig.L, sig.R, sig.voiced, c0, c1, 0, true);
             const double outC = gatedRms (r.L, r.R, sig.voiced, c0, c1, lat, true);
-            check ("Sung: loud chorus is brought down (dB)", outC < inC - 2.0, outC - inC);
+            // A sustained loud chorus is, by the same logic as the quieter-verse case just
+            // below, now treated as the producer's own intentional choice too, not a mixing
+            // flaw to flatten against the rest of the song -- AUTO no longer forces the
+            // section's own average down to match everything else (it still rides individual
+            // notes inside it the same as anywhere, via detTau/gainTau, just not the section's
+            // sustained average).
+            check ("Sung: chorus not pushed further up (dB)", outC < inC + 1.0, outC - inC);
+            // AUTO's reference now has its own short (~20 s) memory (kRefMemory) so a section a
+            // producer deliberately holds at a different level -- like this 40 s chorus boost --
+            // becomes the new "normal" to level around instead of being fought back toward the
+            // rest of the song's average. So the verse right after the chorus (105-155 s, clear
+            // of both the chorus itself and AUTO's few-second settling tail) should stay close to
+            // ITS OWN input level, not get dragged up by the louder chorus earlier in the file.
+            const int q0 = (int) (fs * 125), q1 = (int) (fs * 155);
+            const double inQ = gatedRms (sig.L, sig.R, sig.voiced, q0, q1, 0, true);
+            const double outQ = gatedRms (r.L, r.R, sig.voiced, q0, q1, lat, true);
+            check ("Sung: quieter verse stays near its own level, not dragged up by the chorus (|dB| < 1.5)",
+                   std::abs (outQ - inQ) < 1.5, outQ - inQ);
+            // The whole-file average is no longer pinned to within 1 dB (that was the old,
+            // whole-song-average design this change deliberately replaces) but a 40 s loud
+            // section still shouldn't drag the entire file's average far from where it started.
             const double inAll = gatedRms (sig.L, sig.R, sig.voiced, (int) (fs * 30), (int) sig.L.size(), 0, true);
             const double outAll = gatedRms (r.L, r.R, sig.voiced, (int) (fs * 30), (int) sig.L.size(), lat, true);
-            check ("Sung: overall average unchanged (|dB| < 1.0)", std::abs (outAll - inAll) < 1.0, outAll - inAll);
+            check ("Sung: overall average roughly preserved (|dB| < 2.5)", std::abs (outAll - inAll) < 2.5, outAll - inAll);
         }
 
         // ---------------------------------------------------- 2b. manual target

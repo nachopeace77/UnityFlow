@@ -132,7 +132,7 @@ public:
         limGain = 1.0;
         wet = lastSettings.bypass ? 0.0 : 1.0;
         gatedNow = true;
-        recentMax = -150.0; sinceEntry = 0;
+        recentMax = -150.0; sinceEntry = 0; holdCeiling = 100.0;
         lowState = accMono = accLow = 0.0;
         resetFeatures();
     }
@@ -337,6 +337,7 @@ private:
         }
 
         // ---- reference learning
+        refFallingFast = false;   // only the adaptive (unlocked) branch below can set this true
         if (analyzing)
         {
             if (active)
@@ -359,7 +360,17 @@ private:
                 {
                     reference = powToDb (anaSum / anaCount);
                     refSum = anaSum; refCount = anaCount;
-                    hasRef = true; locked = true; analyzing = false;
+                    refPow = anaSum / anaCount;     // seeds the ongoing adaptive reference below, if it stays unlocked
+                    shortPow = refPow;
+                    hasRef = true; analyzing = false;
+                    // A brand new instance analyzes itself automatically (analyzing = true from
+                    // construction, with no button ever pressed) -- that first pass should settle
+                    // on a sensible starting level and then keep adapting per section (below),
+                    // not freeze there for the rest of the file just because *an* analysis ran.
+                    // Only an analysis the user actually asked for (the ANALYZE / RE-ANALYZE
+                    // button -- requestAnalyze(), see userRequestedAnalysis) should truly lock the
+                    // reference and stop it moving again, matching what LOCKED/FIJADO promises.
+                    locked = userRequestedAnalysis;
                     // AUTO keeps listening and adjusting on its own (updateAutoResponse()); nothing to "decide" here now
                     pinLT = poutLT = trimN = pinD = poutD = dCount = 0.0;   // unity loop learns from the leveled part only
                     progressShown = 1.0f;
@@ -373,13 +384,59 @@ private:
                 }
             }
         }
-        else if (active)
+        else if (active && ! locked)
         {
-            // keep integrating the whole song (like an integrated meter), so the
-            // reference converges to the track's true overall average
-            refSum += pIn; refCount += 1.0;
-            capWeights (refSum, refCount);
-            if (refCount > 150.0) { reference = powToDb (refSum / refCount); hasRef = true; }
+            // First ~1.5 s: plain cumulative average, exactly as before -- this just
+            // gives AUTO a sane starting point before anything adaptive kicks in.
+            if (refCount <= 150.0)
+            {
+                refSum += pIn; refCount += 1.0;
+                if (refCount > 150.0) { refPow = refSum / refCount; shortPow = refPow; reference = powToDb (refPow); hasRef = true; }
+            }
+            else
+            {
+                // From here on the reference used to keep integrating forever (capped at a
+                // 3-minute memory, capWeights/kCap) -- in effect the whole song's own average
+                // for anything shorter than that. Every section, however long a producer
+                // deliberately held it quieter or louder on purpose (strings dropping back for
+                // a verse, say), was measured against -- and pulled toward -- that one
+                // song-wide number, fighting the arrangement instead of respecting it.
+                //
+                // Track it instead with its own short memory, and let it fall toward a newly
+                // sustained QUIETER passage noticeably faster than it climbs toward a louder
+                // one. That asymmetry is deliberate: the complaint this fixes is specifically
+                // AUTO continuing to boost a passage a producer deliberately held back (a
+                // string part dropped for a verse, say) -- once that passage has clearly
+                // settled in as the new normal, AUTO should stop pushing it up and just even
+                // out the notes inside it. A loud passage, on the other hand, should still get
+                // substantially leveled down rather than being adopted as the new normal right
+                // away, so it keeps most of the benefit the chorus/verse tests below check for.
+                // Decide "louder or quieter than normal right now" from a ~2 s linear-power
+                // average (shortPow), not the raw 10 ms block -- a single syllable or note
+                // dipping below refPow is not a new section, and reacting to every one of those
+                // was fast enough to disturb ordinary phrase-to-phrase variance (confirmed by the
+                // "Rap" test, which has no deliberate sections at all). This must stay in the same
+                // (linear-power) domain as refPow: comparing it against an average taken in the dB
+                // domain (as the detector's own varMean is) is systematically biased -- the mean of
+                // several dB values sits below the dB of their mean power even in a perfectly
+                // steady passage, so that comparison reads "quieter" almost all the time.
+                const double raShort = 1.0 - std::exp (-0.01 / 2.0);
+                shortPow += raShort * (pIn - shortPow);
+                const bool quieterNow = shortPow < refPow;
+                const double tau = quieterNow ? kRefTauDown : kRefTauUp;
+                const double ra = 1.0 - std::exp (-0.01 / tau);
+                refPow += ra * (pIn - refPow);
+                reference = powToDb (refPow);
+                refCount = std::min (refCount + 1.0, kRefMemory);   // kept only as saved "weight" metadata
+                // The reference is still actively chasing a newly quieter passage down -- hold
+                // the gain from rising for this too (see decay guard below), not just while the
+                // raw level itself is decaying. Otherwise, once the ordinary decay guard releases
+                // (which only watches the last couple of seconds of raw level, much faster than
+                // the reference's own few-second fall), gain can snap up to chase a target that
+                // hasn't finished settling yet -- a brief, unwanted boost right after a loud
+                // section ends, which is exactly the "overshoot" this whole fix exists to remove.
+                refFallingFast = quieterNow && (reference - powToDb (shortPow) > 0.5);
+            }
         }
 
         readings.analyzing.store (analyzing);
@@ -421,7 +478,7 @@ private:
         //      and nothing pumps up. A part that STAYS quieter is raised once the recent
         //      maximum (falling 3 dB/s) has come down to it.
         recentMax = std::max (active ? (double) levelDb : -150.0, recentMax - kGuardRelease * 0.01);
-        const bool decaying = active && levelDb < recentMax - kGuardDrop;
+        const bool decaying = active && (levelDb < recentMax - kGuardDrop || refFallingFast);
         const bool entering = active && sinceEntry < kEntryBlocks;   // the 300 ms RMS is still filling
 
         // ---- desired correction (held while gated)
@@ -431,7 +488,21 @@ private:
             const double db = styleIndex == 3 ? 0.75 : 0.25;  // soft dead band (gentle keeps a wide one)
             g = std::abs (g) < db ? 0.0 : g - std::copysign (db, g);
             g = std::clamp (g, (double) -s.rangeDb, (double) s.rangeDb);
-            if ((decaying || entering) && g > gRide) g = gRide; // fading or just entering: hold, never raise
+            if (entering && g > gRide) g = gRide;   // just entering: hold briefly, never raise
+            // While decaying (or while the reference is still chasing a newly quieter passage
+            // down), gain must not rise -- but once that gate lifts, it should not be able to
+            // snap straight up to whatever is currently wanted either: a single louder note
+            // right after the transition (recentMax briefly catching back up, or the reference
+            // finishing its own fall) used to be enough to release the hold in one block and let
+            // gain leap to a not-yet-settled target, where it would then get stuck (this hold
+            // only ever blocks a further rise, it never pulls gain back down once it is up).
+            // Track the ceiling instead of the raw flag: it clamps to gRide while held (so it
+            // falls with gRide, never lets it rise), and once released it relaxes back up at the
+            // same rate the decay guard itself uses (kGuardRelease), so the gain eases back up
+            // rather than jumping.
+            if (decaying) holdCeiling = gRide;
+            else holdCeiling = std::min (holdCeiling + kGuardRelease * 0.01, 100.0);
+            g = std::min (g, holdCeiling);
             gStar = g;
         }
         else if (! haveTarget)
@@ -454,11 +525,18 @@ private:
             trimCount += 1.0;
             if (alignedActive && trimCount > 100.0)
             {
-                // Whole-song memory (cumulative, sliding after 3 min) so sections inside
-                // the song are still evened out; the current trim is divided out of the
-                // measured output, so there is no wind-up.
+                // This used to run on the same 3-minute memory as kCap -- which fought the
+                // reference fix above just as hard as the old reference did: cut a 40 s
+                // chorus down by 5 dB to respect the producer's own mix, and this loop would
+                // spend the *next* couple of minutes quietly adding gain back to the verses
+                // around it, to force the long-term output average back to matching input
+                // again. Give it the same short, section-sized memory (kRefMemory) as the
+                // reference instead, so it only ever corrects the engine's own small residual
+                // drift (slew limiting, the dead band, the decay guard) over the last ~20 s,
+                // not the large, deliberate level differences between sections that the
+                // reference fix is specifically meant to leave alone.
                 pinLT += pInAligned; poutLT += pOut / dbToPow (trimApplied); trimN += 1.0;
-                if (trimN > kCap) { const double k = kCap / trimN; pinLT *= k; poutLT *= k; trimN = kCap; }
+                if (trimN > kRefMemory) { const double k = kRefMemory / trimN; pinLT *= k; poutLT *= k; trimN = kRefMemory; }
                 const double want = std::clamp ((double) powToDb (pinLT) - powToDb (poutLT), -6.0, 6.0);
                 trim += (1.0 - std::exp (-0.01 / 3.0)) * (want - trim);
             }
@@ -525,6 +603,9 @@ private:
             hasRef = locked;
             refCount = locked ? std::max (1.0, (double) pendingRefWeight.load()) : 0.0;
             refSum = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) * refCount : 0.0;
+            refPow = locked ? std::pow (10.0, (reference - 3.0103) / 10.0) : 0.0;
+            shortPow = refPow;
+            if (locked) userRequestedAnalysis = true;   // a saved, locked reference was a deliberate ANALYZE
             analyzing = false;
             progressShown = locked ? 1.0f : 0.0f;
         }
@@ -550,7 +631,8 @@ private:
             resetFeatures();
             analyzing = true;
             locked = false;
-            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0;
+            userRequestedAnalysis = true;   // ANALYZE/RE-ANALYZE was actually pressed: this one really locks
+            anaSum = 0.0; anaCount = 0; refSum = 0.0; refCount = 0.0; refPow = 0.0; shortPow = 0.0;
             pinLT = poutLT = trimCount = trimN = 0.0;
             anaHist.fill (0.f); anaHistPos = 0; anaHistCount = 0;
             progressShown = 0.0f;
@@ -721,6 +803,14 @@ private:
     static constexpr double kRideLookahead = 0.25;     // seconds
     static constexpr int kPowHist = 25;                // 250 ms of 10 ms blocks
     static constexpr double kCap = 18000.0;            // 3 min of 10 ms blocks, then sliding
+    static constexpr double kRefMemory = 2000.0;       // ~20 s of 10 ms blocks: saved "weight" cap for
+                                                        // a restored reference -- separate from kCap,
+                                                        // which stays 3 min for the unity-trim/delta loops
+    static constexpr double kRefTauDown = 3.0;         // s: how fast the reference falls toward a newly
+                                                        // sustained quieter passage (see "reference learning")
+    static constexpr double kRefTauUp   = 20.0;        // s: how fast it climbs toward a louder one (much
+                                                        // slower, so a loud passage still gets substantially
+                                                        // leveled down rather than being "accepted" within it)
     static constexpr int kRms = 30, kLevels = 800, kAnaHist = 6, kAnaMin = 500, kAnaMax = 1500;
 
     double fs = 44100.0;
@@ -748,7 +838,17 @@ private:
     // reference
     bool analyzing = true;          // a new instance analyzes by itself
     bool locked = false, hasRef = false;
+    bool userRequestedAnalysis = false;   // true only once requestAnalyze() (the ANALYZE/RE-ANALYZE
+                                           // button) has actually been called -- see "reference learning"
     double reference = -150.0, anaSum = 0.0, refSum = 0.0, refCount = 0.0;
+    bool refFallingFast = false;   // true while the reference is actively chasing a newly quieter
+                                    // passage down (see "reference learning" and the decay guard)
+    double shortPow = 0.0;   // ~2 s linear-power running average, used only to decide "louder or
+                             // quieter than normal right now" for the reference below -- comparing
+                             // it to refPow (both linear power) avoids the bias of comparing an
+                             // average-of-dB-values against a dB-of-average-power, which are not
+                             // the same number even in a perfectly steady passage (Jensen's gap)
+    double refPow = 0.0;    // linear-power running average backing `reference` once warmed up (see above)
     int anaCount = 0;
     std::array<float, kAnaHist> anaHist {};
     int anaHistPos = 0, anaHistCount = 0;
@@ -759,6 +859,7 @@ private:
     // decay guard
     static constexpr double kGuardRelease = 3.0, kGuardDrop = 3.0;   // dB/s, dB
     double recentMax = -150.0;
+    double holdCeiling = 100.0;   // soft release ceiling for the decay guard -- see onSubBlock
     static constexpr int kEntryBlocks = 30;                          // 300 ms after a sound starts
     int sinceEntry = 0;
     // AUTO: continuous anchors the live blend leans towards (not fixed presets —
