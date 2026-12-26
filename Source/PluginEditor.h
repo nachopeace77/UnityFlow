@@ -112,6 +112,8 @@ private:
     // live values (message thread)
     int dispMode = 0;
     float gainDb = 0.f, inRms = -150.f, outRms = -150.f, outPeakHold = -150.f;
+    float outPeakDisplay = -150.f;  // eased copy of outPeakHold shown in the PICO cell (never used for audio)
+    float dynDisplay = 0.f;         // eased copy of the DIN (peak - rms) cell
     int outPeakFrames = 0;
     float targetDb = -150.f, thresholdDb = -50.f, noiseDb = -150.f, refDb = -150.f, deltaDb = 0.f, progress = 0.f;
     bool analyzing = false, locked = false, hasRef = false, bypassed = false, targetAuto = true, thrAuto = true;
