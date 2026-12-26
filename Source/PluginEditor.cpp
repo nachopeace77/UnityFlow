@@ -187,8 +187,15 @@ void UnityFlowEditor::timerCallback()
     thrAuto    = s.getRawParameterValue (ParamIDs::thrAuto)->load() > 0.5f;
 
     gainDb     = r.gainDb.load();
-    inRms      = r.inRmsStereoDb.load();
-    outRms     = r.outRmsStereoDb.load();
+    // The engine already averages RMS over 300 ms, but at a 30 Hz UI refresh the
+    // digits still change every frame -- too fast to actually read. Ease the
+    // numbers shown on screen with their own ~0.8 s time constant; this touches
+    // only the display (inRms/outRms here), never the audio or the gain engine.
+    const float displayA = 1.0f - std::exp (-(1.0f / 30.0f) / 0.8f);
+    const float inRmsRaw  = r.inRmsStereoDb.load();
+    const float outRmsRaw = r.outRmsStereoDb.load();
+    inRms  += displayA * (inRmsRaw  - inRms);
+    outRms += displayA * (outRmsRaw - outRms);
     targetDb   = targetAuto ? r.targetDb.load() : s.getRawParameterValue (ParamIDs::target)->load();
     thresholdDb= thrAuto ? r.thresholdDb.load() : s.getRawParameterValue (ParamIDs::threshold)->load();
     noiseDb    = r.noiseFloorDb.load();
@@ -204,9 +211,11 @@ void UnityFlowEditor::timerCallback()
     meterIn.setLevels (r.inRmsDb[0].load(), r.inRmsDb[1].load(), inPk[0], inPk[1]);
     meterOut.setLevels (r.outRmsDb[0].load(), r.outRmsDb[1].load(), outPk[0], outPk[1]);
 
+    // PICO: hold the loudest peak for ~3 s, then ease it down slowly (~4.5 dB/s)
+    // instead of the old ~1.5 s hold / 15 dB/s drop -- slow enough to actually read.
     const float outPkNow = jmax (outPk[0], outPk[1]);
-    if (outPkNow > outPeakHold) { outPeakHold = outPkNow; outPeakFrames = 45; }
-    else if (--outPeakFrames < 0) outPeakHold = jmax (-150.0f, outPeakHold - 0.5f);
+    if (outPkNow > outPeakHold) { outPeakHold = outPkNow; outPeakFrames = 90; }
+    else if (--outPeakFrames < 0) outPeakHold = jmax (-150.0f, outPeakHold - 0.15f);
 
     history.push (inRms, outRms, bypassed ? 0.0f : gainDb, (targetAuto && ! hasRef) ? -150.0f : targetDb, thresholdDb, ! thrAuto);
 
